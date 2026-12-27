@@ -1,0 +1,60 @@
+name: Linux build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libudev-dev \
+            libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
+            libgl1-mesa-dev libgl1-mesa-dri libwayland-dev \
+            libegl1-mesa-dev xvfb fonts-dejavu-core
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Test workspace
+        run: cargo test --workspace
+
+      - name: Build release binaries
+        run: |
+          cargo build --release -p m725-gui -p m725-cli
+          ls -l target/release/m725-gui target/release/m725-cli
+
+      - name: Demo smoke run (no hardware)
+        run: |
+          mkdir -p artifacts
+          xvfb-run -a env \
+            M725_GUI_DEMO=1 \
+            M725_GUI_SCENARIO=overview-macro \
+            M725_GUI_THEME=light \
+            M725_GUI_DATA_DIR="$PWD/artifacts/data" \
+            M725_GUI_SCREENSHOT="$PWD/artifacts/linux-overview.png" \
+            timeout 60 target/release/m725-gui
+          test -s artifacts/linux-overview.png
+          ls -l artifacts/linux-overview.png
+
+      - name: Upload Linux binaries and screenshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: m725-control-linux-x64
+          path: |
+            target/release/m725-gui
+            target/release/m725-cli
+            artifacts/linux-overview.png
