@@ -1,0 +1,14 @@
+[package]
+name = "m725-cli"
+description = "Command-line configuration tool for the Redragon M725-LIT (USB cable and 2.4 GHz receiver), dry-run by default"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "m725-cli"
+path = "src/main.rs"
+
+[dependencies]
+m725-protocol = { path = "../m725-protocol" }
+m725-device = { path = "../m725-device" }
+clap = { version = "4.6", features = ["derive"] }

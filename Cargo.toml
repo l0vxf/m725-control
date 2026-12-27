@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/m725-protocol",
+    "crates/m725-device",
+    "crates/m725-cli",
+    "crates/m725-gui",
+    "crates/m725-setup",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"

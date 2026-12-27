@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 512 512" role="img" aria-label="M725 Control app mark">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#30343B"/>
+      <stop offset="0.48" stop-color="#1D2025"/>
+      <stop offset="1" stop-color="#101215"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#C7CCD4" stop-opacity="0.72"/>
+      <stop offset="0.45" stop-color="#7A818D" stop-opacity="0.28"/>
+      <stop offset="1" stop-color="#050607" stop-opacity="0.66"/>
+    </linearGradient>
+    <linearGradient id="silver" x1="0.12" y1="0" x2="0.88" y2="1">
+      <stop offset="0" stop-color="#F7F8FA"/>
+      <stop offset="0.34" stop-color="#D4D8DE"/>
+      <stop offset="0.68" stop-color="#98A0AB"/>
+      <stop offset="1" stop-color="#DDE1E7"/>
+    </linearGradient>
+    <linearGradient id="steel" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0" stop-color="#D6EDF7"/>
+      <stop offset="0.45" stop-color="#91BED3"/>
+      <stop offset="1" stop-color="#2F6178"/>
+    </linearGradient>
+    <radialGradient id="wheelCore" cx="0.38" cy="0.32" r="0.85">
+      <stop offset="0" stop-color="#39424C"/>
+      <stop offset="0.6" stop-color="#171A1F"/>
+      <stop offset="1" stop-color="#0B0D10"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Satin graphite app tile -->
+  <rect x="56" y="56" width="400" height="400" rx="96" fill="url(#tile)"/>
+  <rect x="57.25" y="57.25" width="397.5" height="397.5" rx="94.75" fill="none" stroke="url(#rim)" stroke-width="2.5"/>
+  <path d="M150 60H362" fill="none" stroke="#FFFFFF" stroke-opacity="0.20" stroke-width="2" stroke-linecap="round"/>
+
+  <!-- M + mouse: arched button shoulders, central wheel, rounded body outline -->
+  <g transform="translate(0 -10)">
+    <path d="M176 336V190C176 160 208 150 230 172L256 202L282 172C304 150 336 160 336 190V336C321 368 292 384 256 384C220 384 191 368 176 336Z"
+          fill="none" stroke="url(#silver)" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M176 336V190C176 160 208 150 230 172L256 202"
+          fill="none" stroke="#FFFFFF" stroke-opacity="0.35" stroke-width="3" stroke-linecap="round"/>
+
+    <!-- Precision scroll wheel at the heart of the M -->
+    <circle cx="256" cy="202" r="27" fill="url(#wheelCore)"/>
+    <circle cx="256" cy="202" r="27" fill="none" stroke="url(#steel)" stroke-width="9"/>
+    <circle cx="256" cy="202" r="13" fill="none" stroke="#D6EDF7" stroke-opacity="0.35" stroke-width="2"/>
+    <circle cx="256" cy="202" r="4" fill="url(#steel)"/>
+  </g>
+</svg>

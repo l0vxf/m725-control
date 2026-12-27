@@ -1,0 +1,75 @@
+// M725 Control Setup resources: app icon, version info, common-controls and
+// DPI-aware manifest, and the two plain Win32 dialogs (install / uninstall).
+//
+// Compile from this folder into setup.res with the Windows SDK resource
+// compiler (build.rs links setup.res into the installer binary):
+//
+//   rc /nologo /fo setup.res setup.rc
+//
+// Dialog styles are written as numbers so rc.exe needs no headers:
+//   dialog style 0x80C800C8 = WS_POPUP | WS_CAPTION | WS_SYSMENU |
+//                             DS_MODALFRAME | DS_SETFONT | DS_FIXEDSYS
+//   checkbox  0x50010003 = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX
+
+1 ICON "../m725-gui/assets/m725.ico"
+1 24 "setup.manifest"
+
+1 VERSIONINFO
+FILEVERSION 0,1,0,0
+PRODUCTVERSION 0,1,0,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "mayzen"
+            VALUE "FileDescription", "M725 Control Setup"
+            VALUE "FileVersion", "0.1.0.0"
+            VALUE "InternalName", "setup"
+            VALUE "LegalCopyright", "Copyright (c) mayzen"
+            VALUE "OriginalFilename", "setup.exe"
+            VALUE "ProductName", "M725 Control Setup"
+            VALUE "ProductVersion", "0.1.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
+
+// Control IDs shared with src/imp.rs. The dialog resource IDs are 100
+// (install) and 101 (uninstall); IDOK = 1, IDCANCEL = 2.
+
+100 DIALOGEX 0, 0, 300, 158
+STYLE 0x80C800C8
+CAPTION "M725 Control Setup"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    ICON            1, -1, 12, 12, 20, 20
+    LTEXT           "Install M725 Control", 1004, 46, 12, 242, 12
+    LTEXT           "Version 0.1.0. Wired or 2.4 GHz receiver configuration app for the Redragon M725-LIT mouse.", 1005, 46, 26, 242, 36
+    LTEXT           "Install for this user to:", 1009, 46, 64, 242, 10
+    LTEXT           "", 1006, 46, 76, 242, 22
+    CONTROL         "Create a desktop shortcut", 1007, "Button", 0x50010003, 46, 104, 220, 12
+    CONTROL         "Launch M725 Control when setup finishes", 1008, "Button", 0x50010003, 46, 118, 230, 12
+    DEFPUSHBUTTON   "Install", 1, 178, 138, 52, 14
+    PUSHBUTTON      "Cancel", 2, 236, 138, 52, 14
+END
+
+101 DIALOGEX 0, 0, 286, 122
+STYLE 0x80C800C8
+CAPTION "Uninstall M725 Control"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    ICON            1, -1, 12, 12, 20, 20
+    LTEXT           "Uninstall M725 Control", 1004, 46, 12, 228, 12
+    LTEXT           "", 1005, 46, 26, 228, 48
+    DEFPUSHBUTTON   "Uninstall", 1, 164, 102, 52, 14
+    PUSHBUTTON      "Cancel", 2, 222, 102, 52, 14
+END

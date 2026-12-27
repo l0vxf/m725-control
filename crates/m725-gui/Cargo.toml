@@ -1,0 +1,32 @@
+[package]
+name = "m725-gui"
+description = "Native configuration GUI for the Redragon M725-LIT (USB cable and 2.4 GHz receiver)"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "m725_gui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "m725-gui"
+path = "src/main.rs"
+
+[dependencies]
+m725-protocol = { path = "../m725-protocol" }
+m725-device = { path = "../m725-device" }
+m725-cli = { path = "../m725-cli" }
+egui = "0.38.1"
+# PNG encoding for the developer screenshot hook (`M725_GUI_SCREENSHOT`).
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+# glow (OpenGL) backend instead of the default wgpu stack: a single native
+# binary with a much smaller compile footprint; both Windows and Linux support
+# the glow backend.
+eframe = { version = "0.38.1", default-features = false, features = [
+    "glow",
+    "default_fonts",
+    "accesskit",
+    "clipboard",
+    "wayland",
+    "x11",
+] }

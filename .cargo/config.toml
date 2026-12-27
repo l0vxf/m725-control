@@ -1,0 +1,6 @@
+# Single-file Windows release: statically link the MSVC C runtime so
+# target/release/m725-gui.exe has no VCRUNTIME140.dll / UCRT redistributable
+# dependency and runs on a clean Windows install by itself. Only Windows
+# system DLLs (kernel32, user32, gdi32, hid, opengl32, ...) remain imports.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

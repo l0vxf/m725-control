@@ -1,0 +1,16 @@
+[package]
+name = "m725-device"
+description = "HID transport and transaction session layer for the Redragon M725-LIT (USB cable and 2.4 GHz receiver)"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+m725-protocol = { path = "../m725-protocol" }
+
+# On Windows use hidapi's pure-Rust hid.dll backend (no C compiler needed).
+[target.'cfg(target_os = "windows")'.dependencies]
+hidapi = { version = "2.6.7", default-features = false, features = ["windows-native"] }
+
+# Other platforms: default hidapi backends.
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+hidapi = "2.6.7"

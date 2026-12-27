@@ -1,0 +1,7 @@
+[package]
+name = "m725-protocol"
+description = "Pure wire protocol for the Redragon M725-LIT (USB cable and 2.4 GHz receiver) configuration interface, built from PROTOCOL.md"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

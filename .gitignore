@@ -1,0 +1,9 @@
+# Build output
+/target/
+/dist/
+
+# Local reference material - must not be committed
+/original/
+/captures/
+/ghidra_12.2_PUBLIC/
+/Redragon M725-LIT GAMING MOUSE.exe
