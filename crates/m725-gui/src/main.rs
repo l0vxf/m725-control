@@ -99,7 +99,7 @@ fn seed_demo_backups() {
     let _ = std::fs::create_dir_all(&dir);
 
     let baseline = Backup::from_text(include_str!(
-        "../../../captures/live-backup-2026-12-25.txt"
+        "../tests/fixtures/live-backup-2026-12-25.txt"
     ))
     .expect("embedded baseline backup must parse");
 

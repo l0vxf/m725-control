@@ -13,7 +13,7 @@ use m725_gui::worker::{
 use m725_protocol::{BatteryReading, KeyMapBlock, PollingRate, PowerState, SettingsBlock};
 
 fn baseline_snapshot() -> Snapshot {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../captures/live-backup-2026-12-25.txt");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/live-backup-2026-12-25.txt");
     let text = std::fs::read_to_string(path).expect("baseline backup must exist");
     let backup = Backup::from_text(&text).expect("baseline backup must parse");
     Snapshot {

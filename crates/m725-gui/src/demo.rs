@@ -13,7 +13,7 @@ use m725_protocol::{BatteryReading, KeyMapBlock, PowerState, SettingsBlock};
 
 use crate::worker::{DeviceSession, SessionSource};
 
-const BASELINE_TEXT: &str = include_str!("../../../captures/live-backup-2026-12-25.txt");
+const BASELINE_TEXT: &str = include_str!("../tests/fixtures/live-backup-2026-12-25.txt");
 
 struct DemoState {
     snapshot: Snapshot,

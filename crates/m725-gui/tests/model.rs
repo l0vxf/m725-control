@@ -17,16 +17,10 @@ use m725_protocol::{
     SleepField, Support, KEYMAP_RECORDS,
 };
 
-fn workspace_file(relative: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join(relative)
-}
-
 fn baseline_backup() -> Backup {
-    let text = std::fs::read_to_string(workspace_file("captures/live-backup-2026-12-25.txt"))
-        .expect("baseline backup capture must exist");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/live-backup-2026-12-25.txt");
+    let text = std::fs::read_to_string(path).expect("baseline backup fixture must exist");
     Backup::from_text(&text).expect("baseline backup must parse")
 }
 
