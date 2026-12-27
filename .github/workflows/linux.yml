@@ -50,11 +50,49 @@ jobs:
           test -s artifacts/linux-overview.png
           ls -l artifacts/linux-overview.png
 
-      - name: Upload Linux binaries and screenshot
+      - name: Package Linux tarball
+        run: |
+          set -euo pipefail
+          pkg="artifacts/package/m725-control-linux-x64"
+          mkdir -p "$pkg"
+          cp target/release/m725-gui target/release/m725-cli "$pkg/"
+          chmod 755 "$pkg/m725-gui" "$pkg/m725-cli"
+          cat > "$pkg/README.txt" <<'EOF'
+          M725 Control 0.1.0 (Linux x64)
+          ===============================
+
+          m725-gui   Native configuration GUI (X11/Wayland, OpenGL)
+          m725-cli   Command-line tool (dry-run by default)
+
+          Run:
+            ./m725-gui                                  # with a mouse attached
+            M725_GUI_DEMO=1 ./m725-gui                  # demo mode, no hardware
+            ./m725-cli --help
+
+          Build requirements for this binary: glibc-based x86_64 Linux, an
+          X11 or Wayland desktop with OpenGL, and libudev (usually installed).
+
+          Device access: reading and writing the mouse needs permission for its
+          hidraw node. Install a udev rule for vendor 320f, or run as root:
+            SUBSYSTEM=="hidraw", ATTRS{idVendor}=="320f", MODE="0660", TAG+="uaccess"
+
+          This Linux build is produced by the "Linux build" GitHub Actions
+          workflow. The test suite and a headless demo run pass; real hardware
+          I/O on Linux has not been verified yet. "Quick mouse setup" opens the
+          Windows Mouse Properties dialog and is Windows-only.
+
+          Developer: mayzen. Not affiliated with or endorsed by Redragon.
+          EOF
+          tar -C artifacts/package -czf artifacts/m725-control-linux-x64.tar.gz m725-control-linux-x64
+          tar -tzvf artifacts/m725-control-linux-x64.tar.gz
+          ls -l artifacts/m725-control-linux-x64.tar.gz
+
+      - name: Upload Linux binaries, tarball and screenshot
         uses: actions/upload-artifact@v4
         with:
           name: m725-control-linux-x64
           path: |
             target/release/m725-gui
             target/release/m725-cli
+            artifacts/m725-control-linux-x64.tar.gz
             artifacts/linux-overview.png
