@@ -6,8 +6,12 @@ priv const NS_PER_SEC: u64 = 1_000_000_000
 
 pub fn main() -> u8 {
     provide { std.sys.Host, m725.device.HidSetup, m725.device.HidIo } {
+        let parsed = match m725.cli.Cli.parse_with_usage(std.os.args()) {
+            .Ok(v) => v
+            .Err(usage) => return cli.report(usage)
+        }
         try {
-            run()?
+            run(parsed)?
             0
         } catch {
             e => {
@@ -18,8 +22,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn run() -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, m725.device.HidSetup, m725.device.Transport } fails { m725.cli.CliError } {
-    let cli = m725.cli.Cli.parse_validated(std.os.args())?
+priv fn run(cli: m725.cli.Cli) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, m725.device.HidSetup, m725.device.Transport } fails { m725.cli.CliError } {
     match cli.command {
         .List => cmd_list()?
         .Read { link } => cmd_read(link)?

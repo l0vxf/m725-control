@@ -77,16 +77,25 @@ priv fn validate_command(command: Command) -> () fails { CliError } {
     }
 }
 
+/// Parse arguments (without the program name), keeping the `std.cli` usage
+/// (including help) distinct from validation failures.
+pub fn Cli.parse_with_usage(args: Vec<str>) -> Result<Cli, cli.Usage> {
+    let parsed = cli.parse<Cli>(args) catch {
+        usage => return .Err(usage)
+    }
+    validate_command(parsed.command.clone()) catch {
+        e => return .Err(cli.refuse(e.message))
+    }
+    .Ok(parsed)
+}
+
 /// Parse arguments (without the program name) and apply clap-equivalent range
 /// checks that `std.cli` does not express.
 pub fn Cli.parse_validated(args: Vec<str>) -> Result<Cli, CliError> {
-    let parsed = cli.parse<Cli>(args) catch {
-        usage => return .Err(err(usage.message.clone()))
+    match Cli.parse_with_usage(args) {
+        .Ok(v) => .Ok(v)
+        .Err(usage) => .Err(err(usage.message.clone()))
     }
-    validate_command(parsed.command.clone()) catch {
-        e => return .Err(e)
-    }
-    .Ok(parsed)
 }
 
 @derive(cli.Command, Eq, Show)
