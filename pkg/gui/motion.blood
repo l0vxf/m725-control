@@ -1,0 +1,48 @@
+namespace m725.gui
+
+// Soft, calm motion helpers for the silver UI.
+//
+// Transitions are short ease-out fades or slides (150-200 ms). Nothing bounces
+// or overshoots. The ambient breath is a slow cosine in 0.0..=1.0 that callers
+// freeze when reduced motion is requested.
+
+/// The default base duration, kept here so call sites read in one vocabulary.
+pub const MOTION_BREATH_BASE: f32 = 0.18
+
+/// Ease-out curve for fades and slides: fast departure, soft landing.
+pub fn ease_out(t: f32) -> f32 {
+    let u = std.f32.clamp(t, 0.0, 1.0)
+    let inv = 1.0 - u
+    1.0 - inv * inv * inv
+}
+
+/// Vertical travel in pixels for a settling element (`0` when fully in place).
+pub fn settle_y(t: f32, travel: f32) -> f32 {
+    (1.0 - ease_out(t)) * travel
+}
+
+/// Slow cosine breath in `0.0..=1.0`: `0` at the phase boundary, `1` halfway
+/// through the period. Never overshoots.
+pub fn breathe(time: f64, period_secs: f32) -> f32 {
+    let period = std.f64.clamp(period_secs.to_f64(), 0.001, 1_000_000.0)
+    let phase = std.f64.rem_euclid(time, period) / period
+    let wave = 0.5 - 0.5 * std.f64.cos(std.f64.TAU * phase)
+    std.f32.clamp(wave.to_f32(), 0.0, 1.0)
+}
+
+/// `M725_GUI_REDUCED_MOTION` truthy check (`1`/`true`/`yes`/`on`).
+pub fn reduced_value(raw: Option<str>) -> bool {
+    match raw {
+        .None => false
+        .Some(value) => {
+            let v = std.text.lower(std.text.trim(value))
+            v == "1" || v == "true" || v == "yes" || v == "on"
+        }
+    }
+}
+
+/// Fade opacity with a floor so the first frame never vanishes.
+pub fn fade_opacity(t: f32, floor: f32) -> f32 {
+    let f = std.f32.clamp(floor, 0.0, 1.0)
+    f + (1.0 - f) * ease_out(t)
+}

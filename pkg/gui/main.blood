@@ -1,0 +1,91 @@
+namespace m725.gui
+
+// Native m725-gui entry point: environment wiring, demo fixtures and the
+// ui.app run loop over the pure app state/update/view modules.
+
+priv fn seed_write(path: str, text: str) needs { std.sys.Fs } {
+    std.sys.write_text(path, text) ?? ()
+}
+
+priv fn seed_demo_backups() needs { std.sys.Env, std.sys.Fs } {
+    let dir = backups_dir()
+    std.sys.Fs.make_dir_all(dir) ?? ()
+
+    let baseline = m725.cli.Backup.from_snapshot(demo_baseline_snapshot())
+    let older = baseline
+    older.settings.set_polling(.Hz1000)
+    older.settings.set_preset_dpi(0u64, 800u32) ?? ()
+    older.settings.set_preset_rgb(2u64, [0u8, 140u8, 255u8]) ?? ()
+
+    seed_write(std.path.join(dir, "backup-20261224-191500Z.txt"), m725.cli.Backup.to_text(older))
+    seed_write(std.path.join(dir, "pre-apply-20261225-093000Z.txt"), m725.cli.Backup.to_text(baseline))
+    seed_write(std.path.join(dir, "notes-not-a-backup.txt"), "not a backup\n")
+
+    let pdir = profiles_dir()
+    std.sys.Fs.make_dir_all(pdir) ?? ()
+    seed_write(std.path.join(pdir, "profile-20261224-190000Z.txt"), profile_text(older, "Work"))
+    seed_write(std.path.join(pdir, "profile-20261225-091500Z.txt"), profile_text(baseline, "Gaming"))
+}
+
+priv fn run_gui(
+    move device: DeviceState,
+    demo_mode: bool,
+    w: f32,
+    h: f32,
+) -> u8 needs { DeviceIo, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, ui.WindowHost } {
+    let state = app_startup(move device, demo_mode)
+    match std.sys.Env.var("M725_GUI_THEME") {
+        .Some(value) => match ThemeMode.parse(value) {
+            .Some(mode) => state.theme_mode = mode
+            .None => {}
+        }
+        .None => {}
+    }
+    ui.app.run("M725 Control", w, h, move state, app_draw, app_update)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        match std.sys.Env.var("M725_GUI_SEED_DEMO_BACKUPS") {
+            .Some(_) => seed_demo_backups()
+            .None => {}
+        }
+
+        let demo_value = match std.sys.Env.var("M725_GUI_DEMO") {
+            .Some(value) => value
+            .None => ""
+        }
+
+        let base_size: (f32, f32) = match std.sys.Env.var("M725_GUI_SIZE") {
+            .Some(value) => match parse_size(value) {
+                .Some(size) => size
+                .None => (1120.0, 780.0)
+            }
+            .None => (1120.0, 780.0)
+        }
+        let scale = match std.sys.Env.var("M725_GUI_SCALE") {
+            .Some(value) => match parse_scale(value) {
+                .Some(s) => s
+                .None => 1.0
+            }
+            .None => 1.0
+        }
+        let (w, h) = base_size
+        let width = w * scale
+        let height = h * scale
+
+        if demo_value == "missing" {
+            provide { m725.gui.MemoryDeviceIo } {
+                run_gui(demo_missing_state(), true, width, height)
+            }
+        } else if demo_value == "" || demo_value == "0" {
+            provide { m725.device.HidSetup, m725.device.HidIo, m725.gui.HidDeviceIo } {
+                run_gui(DeviceState.Hid, false, width, height)
+            }
+        } else {
+            provide { m725.gui.MemoryDeviceIo } {
+                run_gui(demo_state(), true, width, height)
+            }
+        }
+    }
+}

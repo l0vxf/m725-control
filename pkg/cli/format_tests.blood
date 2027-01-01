@@ -1,0 +1,176 @@
+namespace m725.cli
+
+// Formatting tests (mirrors the formatting section of cli_logic.rs).
+
+test "format_report_shows_four_rows_of_sixteen_bytes" {
+    let text = format_report(m725.protocol.begin())
+    let lines = std.text.lines(text)
+    assert lines.len() == 4
+    assert lines[0] == "04 01 00 01 00 00 00 00 00 00 00 00 00 00 00 00"
+    for i in 1..lines.len() {
+        assert lines[i] == "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+    }
+}
+
+test "settings_write_packets_are_begin_chunks_end_with_write_template" {
+    let block = fx_read_settings()
+    let packets = settings_write_packets(block)
+    assert packets.len() == 4
+    assert packets[0] == m725.protocol.begin()
+    assert packets[3] == m725.protocol.end()
+    let wire = block.write_bytes()
+    assert wire[61] == 3 && wire[62] == 3 && wire[70] == 3 && wire[71] == 3
+    let chunks = m725.protocol.write_settings_chunks(wire)
+    assert packets[1] == chunks[0]
+    assert packets[2] == chunks[1]
+    assert packets[2][0] == 0x04 && packets[2][1] == 0x81 && packets[2][2] == 0x02 && packets[2][3] == 0x06
+    assert packets[2][4] == 0x1E && packets[2][5] == 0x38 && packets[2][6] == 0x00 && packets[2][7] == 0x00
+
+    let km_packets = keymap_write_packets(fx_keymap_read())
+    assert km_packets.len() == 7
+    assert km_packets[0] == m725.protocol.read_descriptor()
+    assert km_packets[1] == m725.protocol.read_descriptor()
+    assert km_packets[2] == m725.protocol.begin()
+    let km_chunks = m725.protocol.write_keymap_chunks(fx_keymap_read().bytes)
+    assert km_packets[3] == km_chunks[0]
+    assert km_packets[4] == km_chunks[1]
+    assert km_packets[5] == km_chunks[2]
+    assert km_packets[6] == m725.protocol.end()
+}
+
+test "format_packets_labels_opcode_length_offset_and_lists_exact_rows" {
+    let packets = settings_write_packets(fx_read_settings())
+    assert packets.len() == 4
+    let text = format_packets(packets)
+    assert text.contains("packet 0: opcode=0x01 len=0 offset=0")
+    assert text.contains("packet 1: opcode=0x06 len=56 offset=0")
+    assert text.contains("packet 2: opcode=0x06 len=30 offset=56")
+    assert text.contains("packet 3: opcode=0x02 len=0 offset=0")
+    let lines = std.text.lines(text)
+    let rows: u64 = 0
+    for l in lines {
+        let t = l.trim_start()
+        if !l.starts_with("packet") && t.starts_with("0") {
+            rows = rows + 1
+        }
+    }
+    assert rows == 16
+    assert text.contains("04 81 02 06 1E 38 00 00")
+}
+
+test "diff_and_format_diff_list_changed_offsets_in_order" {
+    let old = fx_block86(FX_READ86)
+    let new = old
+    new[25] = 0x0E
+    new[26] = 0x0E
+    new[61] = 0x03
+    let diffs = diff_bytes(old, new)
+    assert diffs.len() == 3
+    assert diffs[0] == ByteDiff { offset: 25, old: 0x0F, new: 0x0E }
+    assert diffs[1] == ByteDiff { offset: 26, old: 0x0F, new: 0x0E }
+    assert diffs[2] == ByteDiff { offset: 61, old: 0x00, new: 0x03 }
+    assert format_diff(old, new) == "  byte 25 (0x19): 0x0F -> 0x0E\n  byte 26 (0x1A): 0x0F -> 0x0E\n  byte 61 (0x3D): 0x00 -> 0x03"
+    assert format_diff(old, old) == "  (no byte changes)"
+}
+
+test "settings_format_matches_launch_baseline" {
+    let expected = "settings:\n  polling: 500 Hz (byte 11 = 0x02)\n  debounce: 8 ms (byte 81 = 0x01)\n  sleep Bluetooth Level 1: 3 min (byte 77 = 0x03)\n  sleep Bluetooth Level 2: 10 min (byte 78 = 0x0A)\n  sleep 2.4G Level 1: 3 min (byte 79 = 0x03)\n  sleep 2.4G Level 2: 10 min (byte 80 = 0x0A)\n  active preset: 3 (Dpi3)\n  Dpi1 [enabled]: DPI 400 (encoded 0x0707), second 0x0190 (400), RGB #FF0000\n  Dpi2 [enabled]: DPI 800 (encoded 0x0F0F), second 0x0320 (800), RGB #0000FF\n  Dpi3 [enabled]: DPI 1600 (encoded 0x1F1F), second 0x0640 (1600), RGB #00FF00\n  Dpi4 [enabled]: DPI 2400 (encoded 0x2F2F), second 0x0C80 (3200), RGB #00FFFF\n  Dpi5 [enabled]: DPI 4000 (encoded 0x4F4F), second 0x1900 (6400), RGB #FF00FF"
+    assert format_settings(fx_read_settings()) == expected
+}
+
+test "settings_format_reports_unknown_and_invalid_fields_honestly" {
+    let raw = fx_block86(FX_READ86)
+    raw[11] = 0x04
+    raw[12] = 0x09
+    raw[14] = 0x00
+    raw[16] = 0x01
+    raw[17] = 0x02
+    raw[23] = 0x02
+    raw[29] = 0x12
+    raw[30] = 0x34
+    raw[31] = 0x56
+    let text = format_settings(m725.protocol.SettingsBlock.from_bytes(raw))
+    assert text.contains("polling: unknown code 0x04 (byte 11)")
+    assert text.contains("active preset: invalid index 9 (byte 12)")
+    assert text.contains("Dpi1 [disabled]: DPI invalid encoding (0x0201), second 0x0190 (400), RGB #FF0000")
+    assert text.contains("Dpi2 [enable byte 0x02]: DPI 800 (encoded 0x0F0F), second 0x0320 (800), RGB #123456")
+}
+
+test "keymap_format_matches_launch_baseline" {
+    let expected = "keymap:\n  [0] 0x100100 Left click (confirmed)\n  [1] 0x100400 Middle click (live-tested)\n  [2] 0x100200 Right click (live-tested)\n  [3] 0x101000 Forward (confirmed)\n  [4] 0x100800 Back (live-tested)\n  [5] 0x130300 DPI Cycle (confirmed)\n  [6] 0xA03000 unknown\n  [7] 0xA03100 unknown\n  [8..41] 0x000000 (empty)"
+    assert format_keymap(fx_keymap_read()) == expected
+}
+
+test "keymap_format_shows_single_and_multiple_empty_ranges" {
+    let km = fx_keymap_read()
+    km.set_code(10, 0x100100)?
+    let text = format_keymap(km)
+    assert text.contains("  [8..9] 0x000000 (empty)")
+    assert text.contains("  [10] 0x100100 Left click (confirmed)")
+    assert text.contains("  [11..41] 0x000000 (empty)")
+    assert !text.contains("[8..41]")
+}
+
+test "keymap_format_names_new_actions_and_support_levels" {
+    let km = m725.protocol.KeyMapBlock.from_bytes(fx_block126_prefix("14320214190420000420080430CD00400200201006700000"))
+    let expected = "keymap:\n  [0] 0x143202 Fire 50 ms / 2 keys (confirmed)\n  [1] 0x141904 Fire 25 ms / 4 keys (experimental)\n  [2] 0x200004 Keyboard A (confirmed)\n  [3] 0x200804 Keyboard Win + A (experimental)\n  [4] 0x30CD00 Play/Pause (confirmed)\n  [5] 0x400200 Wake Up (confirmed)\n  [6] 0x201006 Copy (confirmed)\n  [7] 0x700000 unknown\n  [8..41] 0x000000 (empty)"
+    assert format_keymap(km) == expected
+}
+
+test "device_summary_format_marks_only_the_wired_config_collection" {
+    let cfg = m725.device.DeviceSummary {
+        path: "\\\\?\\hid#vid_320f&pid_226e&mi_01#col02"
+        vendor_id: 0x320F
+        product_id: 0x226E
+        interface_number: 1
+        usage_page: 0xFF1C
+        usage: 0x0092
+        product: .Some("Redragon M725-LIT")
+        manufacturer: .Some("Redragon")
+        is_wired_config: true
+        is_receiver_config: false
+    }
+    let line = format_device_summary(cfg)
+    assert line == "vid=0x320F pid=0x226E iface=1 usage=0xFF1C:0x0092 [WIRED CONFIG] product=\"Redragon M725-LIT\" path=\\\\?\\hid#vid_320f&pid_226e&mi_01#col02"
+    let receiver = m725.device.DeviceSummary {
+        path: "p"
+        vendor_id: 0x320F
+        product_id: 0x226F
+        interface_number: 1
+        usage_page: 0xFF1C
+        usage: 0x0092
+        product: .None
+        manufacturer: .Some("Redragon")
+        is_wired_config: false
+        is_receiver_config: true
+    }
+    let line = format_device_summary(receiver)
+    assert line.contains("[RECEIVER CONFIG]")
+    assert !line.contains("[WIRED CONFIG]")
+    assert line.contains("product=(unknown)")
+    let dongle = m725.device.DeviceSummary {
+        path: "p"
+        vendor_id: 0x320F
+        product_id: 0x226F
+        interface_number: 1
+        usage_page: 0xFF1C
+        usage: 0x0092
+        product: .None
+        manufacturer: .Some("Redragon")
+        is_wired_config: false
+        is_receiver_config: false
+    }
+    let line = format_device_summary(dongle)
+    assert !line.contains("[WIRED CONFIG]")
+    assert !line.contains("[RECEIVER CONFIG]")
+    assert line.contains("product=(unknown)")
+}
+
+test "battery_report_formats_captured_readings" {
+    let receiver = m725.protocol.BatteryReading.decode([0x61, 0x00])?
+    assert format_battery_report(.Receiver, receiver) == "link: 2.4 GHz receiver (PID 0x226F)\nbattery: 97%\ncharging status: not charging"
+    let charging = m725.protocol.BatteryReading.decode([0x63, 0x01])?
+    assert format_battery_report(.Wired, charging) == "link: wired (PID 0x226E)\nbattery: 99%\ncharging status: charging"
+    let full = m725.protocol.BatteryReading.decode([0x64, 0x02])?
+    assert format_battery_report(.Wired, full) == "link: wired (PID 0x226E)\nbattery: 100%\ncharging status: fully charged"
+}

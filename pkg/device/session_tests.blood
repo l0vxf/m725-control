@@ -1,0 +1,1151 @@
+namespace m725.device
+
+// Session-layer tests with a scripted transport and captured frames.
+
+priv fn hex(s: str) -> Vec<u8> {
+    let clean = std.text.replace(std.text.replace(std.text.replace(s, " ", ""), "\n", ""), "\r", "")
+    std.text.from_hex(clean) ?? {
+        let empty: Vec<u8> = []
+        empty
+    }
+}
+
+priv fn frame(s: str) -> [u8; 64] {
+    let v = hex(s)
+    let out = [0u8; 64]
+    for i in 0..v.len() {
+        out[i] = v[i]
+    }
+    out
+}
+
+priv fn reply_with(req: [u8; 64], data: [u8]) -> [u8; 64] {
+    let out = [0u8; 64]
+    for i in 0..8u64 {
+        out[i] = req[i]
+    }
+    for i in 0..data.len() {
+        out[8u64 + i] = data[i]
+    }
+    out
+}
+
+priv fn fixed34(s: str) -> [u8; 34] {
+    let v = hex(s)
+    let out = [0u8; 34]
+    for i in 0..v.len() {
+        out[i] = v[i]
+    }
+    out
+}
+
+priv fn fixed86(s: str) -> [u8; 86] {
+    let v = hex(s)
+    let out = [0u8; 86]
+    for i in 0..v.len() {
+        out[i] = v[i]
+    }
+    out
+}
+
+priv fn fixed126(s: str) -> [u8; 126] {
+    let v = hex(s)
+    let out = [0u8; 126]
+    for i in 0..v.len() {
+        out[i] = v[i]
+    }
+    out
+}
+
+priv fn op_ok(v: u8) -> Result<u8, SessionError> {
+    .Ok(v)
+}
+
+priv fn op_err(e: SessionError) -> Result<u8, SessionError> {
+    .Err(e.clone())
+}
+
+const OP01: str = "0401000100000000"
+const OP02: str = "0402000200000000"
+const POLL_REQ: str = "041C001A02000000"
+const POLL_RSP: str = "041C001A020000006402"
+const OP03_REQ: str = "0425000322000000"
+const OP03_RSP: str = "0425000322000000AA550000202A1803012589269500E4000005"
+const OP05_1_REQ: str = "0406000501000000"
+const OP05_2_REQ: str = "043D000538000000"
+const OP05_3_REQ: str = "045B00051E380000"
+const OP07_1_REQ: str = "043F000738000000"
+const OP07_1_RSP: str = "043F000738000000100100100400100200101000100800130300A03000A03100"
+const OP07_2_REQ: str = "0477000738380000"
+const OP07_3_REQ: str = "048500070E700000"
+const OP09_1: str = "045D020938000000100100100400100200130300100800130300A03000A03100"
+const OP09_2: str = "0479000938380000"
+const OP09_3: str = "048700090E700000"
+const HANDSHAKE_REQ: str = "04AA00AA00000000"
+const HANDSHAKE_RSP_AWAKE: str = "04AA00AA00000000FF"
+const HANDSHAKE_RSP_ASLEEP: str = "04AA00AA0000000000"
+const POLL_RSP_RECEIVER_97: str = "041C001A020000006100"
+const RX_OP03_24: str = "041B000318000000"
+const RX_OP03_10_24: str = "042500030A180000"
+const RX_OP05_1: str = "0406000501000000"
+const RX_OP05_24_0: str = "041D000518000000"
+const RX_OP05_24_24: str = "0435000518180000"
+const RX_OP05_24_48: str = "044D000518300000"
+const RX_OP05_14_72: str = "045B00050E480000"
+const RX_OP07_24_0: str = "041F000718000000"
+const RX_OP07_24_24: str = "0437000718180000"
+const RX_OP07_24_48: str = "044F000718300000"
+const RX_OP07_24_72: str = "0467000718480000"
+const RX_OP07_24_96: str = "047F000718600000"
+const RX_OP07_6_120: str = "0485000706780000"
+
+priv fn rx_write_block() -> [u8; 86] {
+    let a = "00010402000100ff000000030200010007079001ff000001"
+    let b = "000e0e20030000ff01001f1f400600ff0001002f2f800c00"
+    let c = "ffff010050500019ff00ff00000303000000000000000303"
+    let d = "0000000000030a030a0000000000"
+    fixed86(std.text.concat(std.text.concat(a, b), std.text.concat(c, d)))
+}
+
+priv fn read_block() -> [u8; 86] {
+    let a = "00010402000100FF0000000202000100"
+    let b = "07079001FF000001000F0F20030000FF"
+    let c = "01001F1F400600FF0001002F2F800C00"
+    let d = "FFFF01004F4F0019FF00FF0000000000"
+    let e = "00000000000000000000000000030A03"
+    let f = "0A0100000000"
+    let joined = std.text.concat(std.text.concat(std.text.concat(a, b), std.text.concat(c, d)), std.text.concat(e, f))
+    fixed86(joined)
+}
+
+priv fn keymap_read_block() -> [u8; 126] {
+    fixed126("100100100400100200101000100800130300A03000A03100")
+}
+
+priv fn descriptor() -> [u8; 34] {
+    fixed34("AA550000202A1803012589269500E4000005")
+}
+
+priv fn launch_read_script() -> ScriptedTransport {
+    let read = read_block()
+    let t = ScriptedTransport.new()
+    t = t.reply(frame(OP01))
+    t = t.reply(frame(OP03_RSP))
+    t = t.reply(frame(OP07_1_RSP))
+    t = t.reply(frame(OP07_2_REQ))
+    t = t.reply(frame(OP07_3_REQ))
+    t = t.reply(frame(OP02))
+    t = t.reply(frame(OP05_1_REQ))
+    t = t.reply(reply_with(frame(OP05_2_REQ), read[0..56]))
+    t = t.reply(reply_with(frame(OP05_3_REQ), read[56..86]))
+    t
+}
+
+test "read all follows captured launch recipe and assembles blocks" {
+    provide { ScriptedIo, std.sys.Clock.Fixed } {
+        let t = launch_read_script()
+        let link = Link.new(move t)
+        let snap = link.read_all()?
+        assert snap.settings.bytes == read_block()
+        assert snap.keymap.bytes == keymap_read_block()
+        assert snap.descriptor.bytes == descriptor()
+        assert snap.descriptor.magic_ok()
+        let expected: Vec<[u8; 64]> = [
+            frame(OP01), frame(OP03_REQ), frame(OP07_1_REQ), frame(OP07_2_REQ),
+            frame(OP07_3_REQ), frame(OP02), frame(OP05_1_REQ), frame(OP05_2_REQ),
+            frame(OP05_3_REQ),
+        ]
+        assert link.scripted_writes() == expected
+        let timeouts = link.scripted_timeouts()
+        assert timeouts.len() == 9u64
+        for i in 0..9u64 { assert timeouts[i] == 1000i32 }
+        assert link.scripted_pending_reads() == 0u64
+    }
+}
+
+test "read settings sends the three captured op05 chunks" {
+    provide { ScriptedIo, std.sys.Clock.Fixed } {
+        let read = read_block()
+        let t = ScriptedTransport.new()
+        t = t.reply(frame(OP05_1_REQ))
+        t = t.reply(reply_with(frame(OP05_2_REQ), read[0..56]))
+        t = t.reply(reply_with(frame(OP05_3_REQ), read[56..86]))
+        let link = Link.new(move t)
+        let block = link.read_settings()?
+        assert block.bytes == read
+        let expected: Vec<[u8; 64]> = [frame(OP05_1_REQ), frame(OP05_2_REQ), frame(OP05_3_REQ)]
+        assert link.scripted_writes() == expected
+    }
+}
+
+test "read keymap is bracketed by begin end and assembles 126 bytes" {
+    provide { ScriptedIo, std.sys.Clock.Fixed } {
+        let t = ScriptedTransport.new()
+        t = t.reply(frame(OP01))
+        t = t.reply(frame(OP07_1_RSP))
+        t = t.reply(frame(OP07_2_REQ))
+        t = t.reply(frame(OP07_3_REQ))
+        t = t.reply(frame(OP02))
+        let link = Link.new(move t)
+        let km = link.read_keymap()?
+        assert km.bytes == keymap_read_block()
+        let expected: Vec<[u8; 64]> = [
+            frame(OP01), frame(OP07_1_REQ), frame(OP07_2_REQ), frame(OP07_3_REQ), frame(OP02),
+        ]
+        assert link.scripted_writes() == expected
+    }
+}
+
+test "read descriptor sends one op03 and returns 34 bytes" {
+    provide { ScriptedIo, std.sys.Clock.Fixed } {
+        let t = ScriptedTransport.new().reply(frame(OP03_RSP))
+        let link = Link.new(move t)
+        let d = link.read_descriptor()?
+        assert d.bytes == descriptor()
+        assert d.magic_ok()
+        let expected: Vec<[u8; 64]> = [frame(OP03_REQ)]
+        assert link.scripted_writes() == expected
+    }
+}
+
+test "write settings emits begin two chunks end and zero pads second chunk" {
+    provide { ScriptedIo, std.sys.Clock.Fixed } {
+        let block = m725.protocol.SettingsBlock.from_bytes(read_block())
+        block.set_preset_dpi(1u64, 750u32)?
+        let wire = block.write_bytes()
+        assert wire[25] == 0x0Eu8 && wire[26] == 0x0Eu8
+        assert wire[61] == 3u8 && wire[62] == 3u8 && wire[70] == 3u8 && wire[71] == 3u8
+        let chunks = m725.protocol.write_settings_chunks(wire)
+        assert chunks[1][0] == 0x04u8
+        assert chunks[1][3] == 0x06u8
+        assert chunks[1][4] == 0x1Eu8
+        assert chunks[1][5] == 0x38u8
+        for i in 0..30u64 {
+            assert chunks[1][8u64 + i] == wire[56u64 + i]
+        }
+        let t = ScriptedTransport.new()
+        t = t.reply(frame(OP01))
+        t = t.reply(chunks[0])
+        t = t.reply(chunks[1])
+        t = t.reply(frame(OP02))
+        let link = Link.new(move t)
+        link.write_settings(block)?
+        let expected: Vec<[u8; 64]> = [frame(OP01), chunks[0], chunks[1], frame(OP02)]
+        assert link.scripted_writes() == expected
+        let writes = link.scripted_writes()
+        assert writes[1][8u64 + 25u64] == 0x0Eu8 && writes[1][8u64 + 26u64] == 0x0Eu8
+        let c2 = writes[2]
+        assert c2[8u64 + 5u64] == 3u8 && c2[8u64 + 6u64] == 3u8
+        assert c2[8u64 + 14u64] == 3u8 && c2[8u64 + 15u64] == 3u8
+        for i in 38..64u64 { assert c2[i] == 0u8 }
+        let timeouts = link.scripted_timeouts()
+        assert timeouts.len() == 4u64
+        for i in 0..4u64 { assert timeouts[i] == 1000i32 }
+    }
+}
+
+test "write keymap emits captured two descriptor reads then begin chunks end" {
+    provide { ScriptedIo, std.sys.Clock.Fixed } {
+        let km = m725.protocol.KeyMapBlock.from_bytes(keymap_read_block())
+        km.set_code(3u64, 0x130300u32)?
+        let chunks = m725.protocol.write_keymap_chunks(km.bytes)
+        assert chunks[0] == frame(OP09_1)
+        assert chunks[1] == frame(OP09_2)
+        assert chunks[2] == frame(OP09_3)
+        let t = ScriptedTransport.new()
+        t = t.reply(frame(OP03_RSP))
+        t = t.reply(frame(OP03_RSP))
+        t = t.reply(frame(OP01))
+        t = t.reply(chunks[0])
+        t = t.reply(chunks[1])
+        t = t.reply(chunks[2])
+        t = t.reply(frame(OP02))
+        let link = Link.new(move t)
+        link.write_keymap(km)?
+        let expected: Vec<[u8; 64]> = [
+            frame(OP03_REQ), frame(OP03_REQ), frame(OP01),
+            frame(OP09_1), frame(OP09_2), frame(OP09_3), frame(OP02),
+        ]
+        assert link.scripted_writes() == expected
+    }
+}
+
+test "failed descriptor read in keymap prelude aborts before begin" {
+    provide { ScriptedIo, std.sys.Clock.Fixed } {
+        let km = m725.protocol.KeyMapBlock.from_bytes(keymap_read_block())
+        let failed = frame(OP03_RSP)
+        failed[7] = 0xFFu8
+        let t = ScriptedTransport.new()
+        t = t.reply(frame(OP03_RSP))
+        t = t.reply(failed)
+        t = t.reply(frame(OP01))
+        let link = Link.new(move t)
+        assert (try link.write_keymap(km)) == .Err(.DeviceStatus { status: 0xFFu8 })
+        let expected: Vec<[u8; 64]> = [frame(OP03_REQ), frame(OP03_REQ)]
+        assert link.scripted_writes() == expected
+        assert !link.scripted_writes().contains(frame(OP01))
+    }
+}
+
+test "failed chunk retries three times then aborts without sending end" {
+    provide { ScriptedIo, std.sys.Clock.Fixed } {
+        let block = m725.protocol.SettingsBlock.from_bytes(read_block())
+        let chunks = m725.protocol.write_settings_chunks(block.write_bytes())
+        let t = ScriptedTransport.new()
+        t = t.reply(frame(OP01))
+        t = t.reply(chunks[0])
+        t = t.fail_read(.Timeout).fail_read(.Timeout).fail_read(.Timeout)
+        let link = Link.new(move t)
+        assert (try link.write_settings(block)) == .Err(.Timeout)
+        let writes = link.scripted_writes()
+        assert writes.len() == 5u64
+        assert writes[0] == frame(OP01)
+        assert writes[1] == chunks[0]
+        for i in 2..5u64 { assert writes[i] == chunks[1] }
+        assert !writes.contains(frame(OP02))
+    }
+}
+
+test "retries after header mismatch and succeeds on second attempt" {
+    provide { ScriptedIo, std.sys.Clock.Fixed } {
+        let t = ScriptedTransport.new().reply(frame(OP01)).reply(frame(OP03_RSP))
+        let link = Link.new(move t)
+        assert link.read_descriptor()?.bytes == descriptor()
+        let expected: Vec<[u8; 64]> = [frame(OP03_REQ), frame(OP03_REQ)]
+        assert link.scripted_writes() == expected
+    }
+}
+
+test "gives up after three mismatched replies with the last error" {
+    provide { ScriptedIo, std.sys.Clock.Fixed } {
+        let wrong_opcode = frame(OP03_RSP)
+        wrong_opcode[3] = m725.protocol.OP_BEGIN
+        let t = ScriptedTransport.new()
+        t = t.reply(wrong_opcode).reply(wrong_opcode).reply(wrong_opcode)
+        let link = Link.new(move t)
+        assert (try link.read_descriptor()) == .Err(.HeaderMismatch {
+            byte: 3u64,
+            expected: m725.protocol.OP_READ_DESCRIPTOR,
+            actual: m725.protocol.OP_BEGIN,
+        })
+        assert link.scripted_writes().len() == 3u64
+    }
+}
+
+test "nonzero status byte aborts immediately without retry" {
+    provide { ScriptedIo, std.sys.Clock.Fixed } {
+        let failed = frame(OP03_RSP)
+        failed[7] = 0xFFu8
+        let t = ScriptedTransport.new().reply(failed).reply(frame(OP03_RSP))
+        let link = Link.new(move t)
+        assert (try link.read_descriptor()) == .Err(.DeviceStatus { status: 0xFFu8 })
+        assert link.scripted_writes().len() == 1u64
+    }
+}
+
+test "timeouts are retried then reported" {
+    provide { ScriptedIo, std.sys.Clock.Fixed } {
+        let t = ScriptedTransport.new()
+        t = t.fail_read(.Timeout).fail_read(.Timeout).fail_read(.Timeout)
+        let link = Link.new(move t)
+        assert (try link.read_descriptor()) == .Err(.Timeout)
+        let expected: Vec<[u8; 64]> = [frame(OP03_REQ), frame(OP03_REQ), frame(OP03_REQ)]
+        assert link.scripted_writes() == expected
+    }
+}
+
+test "timeout and attempt count are configurable" {
+    provide { ScriptedIo, std.sys.Clock.Fixed } {
+        let t = ScriptedTransport.new()
+        t = t.fail_read(.Timeout).fail_read(.Timeout)
+        let link = Link.new(move t).with_timeout(250i32).with_max_attempts(2u64)
+        assert link.timeout_ms() == 250i32
+        assert link.max_attempts() == 2u64
+        assert (try link.read_descriptor()) == .Err(.Timeout)
+        assert link.scripted_writes().len() == 2u64
+        let timeouts = link.scripted_timeouts()
+        assert timeouts.len() == 2u64
+        assert timeouts[0] == 250i32 && timeouts[1] == 250i32
+    }
+}
+
+test "io error on write aborts without retry" {
+    provide { ScriptedIo, std.sys.Clock.Fixed } {
+        let t = ScriptedTransport.new()
+        t.write_error = .Some(.Io("device gone"))
+        let link = Link.new(move t)
+        assert (try link.read_descriptor()) == .Err(.TransportIo("device gone"))
+        assert link.scripted_writes().len() == 0u64
+        assert link.scripted_pending_reads() == 0u64
+    }
+}
+
+test "write timeout is retried" {
+    provide { ScriptedIo, std.sys.Clock.Fixed } {
+        let t = ScriptedTransport.new().reply(frame(OP01))
+        t.write_error = .Some(.Timeout)
+        let link = Link.new(move t)
+        let empty: Vec<u8> = []
+        assert (link.transact(m725.protocol.begin())?) == empty
+        let expected: Vec<[u8; 64]> = [frame(OP01)]
+        assert link.scripted_writes() == expected
+    }
+}
+
+test "read all aborts without end or settings when descriptor fails" {
+    provide { ScriptedIo, std.sys.Clock.Fixed } {
+        let t = ScriptedTransport.new()
+        t = t.reply(frame(OP01)).fail_read(.Timeout).fail_read(.Timeout).fail_read(.Timeout)
+        let link = Link.new(move t)
+        assert (try link.read_all()) == .Err(.Timeout)
+        let expected: Vec<[u8; 64]> = [
+            frame(OP01), frame(OP03_REQ), frame(OP03_REQ), frame(OP03_REQ),
+        ]
+        assert link.scripted_writes() == expected
+        let writes = link.scripted_writes()
+        assert !writes.contains(frame(OP02))
+        for i in 0..writes.len() { assert writes[i][3] != m725.protocol.OP_READ_SETTINGS }
+    }
+}
+
+test "read all stops before end and settings if a keymap chunk fails" {
+    provide { ScriptedIo, std.sys.Clock.Fixed } {
+        let bad_status = frame(OP07_2_REQ)
+        bad_status[7] = 0xFFu8
+        let t = ScriptedTransport.new()
+        t = t.reply(frame(OP01)).reply(frame(OP03_RSP)).reply(frame(OP07_1_RSP)).reply(bad_status)
+        let link = Link.new(move t)
+        assert (try link.read_all()) == .Err(.DeviceStatus { status: 0xFFu8 })
+        let writes = link.scripted_writes()
+        assert writes.len() == 4u64
+        assert writes[3] == frame(OP07_2_REQ)
+        assert !writes.contains(frame(OP02))
+        for i in 0..writes.len() { assert writes[i][3] != m725.protocol.OP_READ_SETTINGS }
+    }
+}
+
+test "mismatched keymap write chunk retries three times without continuing" {
+    provide { ScriptedIo, std.sys.Clock.Fixed } {
+        let km = m725.protocol.KeyMapBlock.from_bytes(keymap_read_block())
+        let chunks = m725.protocol.write_keymap_chunks(km.bytes)
+        let t = ScriptedTransport.new()
+        t = t.reply(frame(OP03_RSP)).reply(frame(OP03_RSP)).reply(frame(OP01))
+        t = t.reply(frame(OP07_1_RSP)).reply(frame(OP07_1_RSP)).reply(frame(OP07_1_RSP))
+        let link = Link.new(move t)
+        let matched = match (try link.write_keymap(km)) {
+            .Err(.HeaderMismatch { .. }) => true,
+            _ => false,
+        }
+        assert matched
+        let writes = link.scripted_writes()
+        assert writes.len() == 6u64
+        assert writes[0] == frame(OP03_REQ) && writes[1] == frame(OP03_REQ)
+        assert writes[2] == frame(OP01)
+        for i in 3..6u64 { assert writes[i] == chunks[0] }
+        assert !writes.contains(chunks[1])
+        assert !writes.contains(chunks[2])
+        assert !writes.contains(frame(OP02))
+    }
+}
+
+test "transact rejects invalid or never captured requests before touching transport" {
+    provide { ScriptedIo, std.sys.Clock.Fixed } {
+        let bad = m725.protocol.build_request(m725.protocol.OP_READ_SETTINGS, 0u16, [0u8; 56])?
+        bad[8] = bad[8] ^ 0x01u8
+        let link1 = Link.new(move ScriptedTransport.new())
+        let stored = bad[1].to_u16() | (bad[2].to_u16() << 8)
+        let computed = m725.protocol.checksum(bad)
+        let expected_bad = SessionError.InvalidRequest(m725.protocol.ProtocolError.ChecksumMismatch { stored, computed })
+        assert (try link1.transact(bad)) == .Err(expected_bad)
+        assert link1.scripted_writes().len() == 0u64
+        assert link1.scripted_pending_reads() == 0u64
+
+        let unseen_op = m725.protocol.build_request(0x04u8, 0u16, [0u8; 34])?
+        let link2 = Link.new(move ScriptedTransport.new())
+        let expected_unseen = SessionError.UnsupportedShape { opcode: 0x04u8, len: 34u8, offset: 0u16 }
+        assert (try link2.transact(unseen_op)) == .Err(expected_unseen)
+        assert link2.scripted_writes().len() == 0u64
+
+        let cases: Vec<(u8, u16, u8)> = [
+            (m725.protocol.OP_READ_SETTINGS, 56u16, 56u8),
+            (m725.protocol.OP_WRITE_SETTINGS, 0u16, 30u8),
+            (m725.protocol.OP_WRITE_SETTINGS, 56u16, 56u8),
+            (m725.protocol.OP_WRITE_KEYMAP, 0u16, 14u8),
+            (m725.protocol.OP_POLL, 56u16, 2u8),
+        ]
+        for i in 0..cases.len() {
+            let (op, off, len) = cases[i]
+            let zeros = Vec.filled(len.to_u64(), 0u8)
+            let req = m725.protocol.build_request(op, off, zeros.view_of())?
+            let link_shape = Link.new(move ScriptedTransport.new())
+            let expected = SessionError.UnsupportedShape { opcode: op, len, offset: off }
+            assert (try link_shape.transact(req)) == .Err(expected)
+            assert link_shape.scripted_writes().len() == 0u64
+        }
+    }
+}
+
+test "poll sends captured request and returns two status bytes" {
+    provide { ScriptedIo, std.sys.Clock.Fixed } {
+        let t = ScriptedTransport.new().reply(frame(POLL_RSP))
+        let link = Link.new(move t)
+        let status = link.poll()?
+        assert status[0] == 0x64u8 && status[1] == 0x02u8
+        let expected: Vec<[u8; 64]> = [frame(POLL_REQ)]
+        assert link.scripted_writes() == expected
+    }
+}
+
+test "wired battery read sends only the captured poll and decodes 64 02" {
+    provide { ScriptedIo, std.sys.Clock.Fixed } {
+        let t = ScriptedTransport.new().reply(frame(POLL_RSP))
+        let link = Link.new(move t)
+        let reading = link.read_battery_once(LinkKind.Wired)?
+        let want = m725.protocol.BatteryReading { percent: 100u8, power: m725.protocol.PowerState.FullyCharged }
+        assert reading == want
+        let expected: Vec<[u8; 64]> = [frame(POLL_REQ)]
+        assert link.scripted_writes() == expected
+    }
+}
+
+test "receiver battery read sends handshake then poll and decodes 61 00" {
+    provide { ScriptedIo, std.sys.Clock.Fixed } {
+        let t = ScriptedTransport.new()
+        t = t.reply(frame(HANDSHAKE_RSP_AWAKE)).reply(frame(POLL_RSP_RECEIVER_97))
+        let link = Link.for_link(move t, LinkKind.Receiver)
+        let reading = link.read_battery_once(LinkKind.Receiver)?
+        let want = m725.protocol.BatteryReading { percent: 97u8, power: m725.protocol.PowerState.NotCharging }
+        assert reading == want
+        let expected: Vec<[u8; 64]> = [frame(HANDSHAKE_REQ), frame(POLL_REQ)]
+        assert link.scripted_writes() == expected
+    }
+}
+
+test "asleep receiver handshake is rejected and does not send poll" {
+    provide { ScriptedIo } {
+        let t = ScriptedTransport.new().reply(frame(HANDSHAKE_RSP_ASLEEP))
+        let link = Link.for_link(move t, LinkKind.Receiver)
+        assert (try link.read_battery_once(LinkKind.Receiver)) == .Err(.HandshakeRejected { reply: 0x00u8 })
+        let expected: Vec<[u8; 64]> = [frame(HANDSHAKE_REQ)]
+        assert link.scripted_writes() == expected
+        assert link.scripted_pending_reads() == 0u64
+    }
+}
+
+test "receiver wake retried by calling again after asleep reply" {
+    provide { ScriptedIo } {
+        let t = ScriptedTransport.new()
+        t = t.reply(frame(HANDSHAKE_RSP_ASLEEP))
+        t = t.reply(frame(HANDSHAKE_RSP_AWAKE))
+        t = t.reply(frame(POLL_RSP_RECEIVER_97))
+        let link = Link.for_link(move t, LinkKind.Receiver)
+        assert (try link.read_battery_once(LinkKind.Receiver)) == .Err(.HandshakeRejected { reply: 0x00u8 })
+        let reading = link.read_battery_once(LinkKind.Receiver)?
+        assert reading.percent == 97u8
+        let expected: Vec<[u8; 64]> = [frame(HANDSHAKE_REQ), frame(HANDSHAKE_REQ), frame(POLL_REQ)]
+        assert link.scripted_writes() == expected
+    }
+}
+
+test "receiver poll with unknown battery reply is an error" {
+    provide { ScriptedIo } {
+        let bad = frame("041C001A020000006103")
+        let t = ScriptedTransport.new().reply(frame(HANDSHAKE_RSP_AWAKE)).reply(bad)
+        let link = Link.for_link(move t, LinkKind.Receiver)
+        let want = SessionError.Battery(m725.protocol.BatteryDecodeError.UnknownPowerState { code: 3u8 })
+        assert (try link.read_battery_once(LinkKind.Receiver)) == .Err(want)
+    }
+}
+
+test "receiver timeout is 5000 ms and wired is 1000 ms" {
+    provide { ScriptedIo } {
+        let wired = Link.new(move ScriptedTransport.new())
+        assert wired.kind() == LinkKind.Wired
+        assert wired.timeout_ms() == 1000i32
+        let rx = Link.for_link(move ScriptedTransport.new(), LinkKind.Receiver)
+        assert rx.kind() == LinkKind.Receiver
+        assert rx.timeout_ms() == 5000i32
+        assert rx.with_timeout(250i32).timeout_ms() == 250i32
+        assert Link.new(move ScriptedTransport.new()).with_timeout(250i32).timeout_ms() == 250i32
+        assert LinkKind.Wired.transfer_mode() == m725.protocol.TransferMode.Wired
+        assert LinkKind.Receiver.transfer_mode() == m725.protocol.TransferMode.Receiver
+    }
+}
+
+test "receiver descriptor read sends handshake then two chunks" {
+    provide { ScriptedIo } {
+        let desc = descriptor()
+        let t = ScriptedTransport.new()
+        t = t.reply(frame(HANDSHAKE_RSP_AWAKE))
+        t = t.reply(reply_with(frame(RX_OP03_24), desc[0..24]))
+        t = t.reply(reply_with(frame(RX_OP03_10_24), desc[24..34]))
+        let link = Link.for_link(move t, LinkKind.Receiver)
+        assert link.read_descriptor()?.bytes == desc
+        let expected: Vec<[u8; 64]> = [
+            frame(HANDSHAKE_REQ), frame(RX_OP03_24), frame(RX_OP03_10_24),
+        ]
+        assert link.scripted_writes() == expected
+        assert link.scripted_pending_reads() == 0u64
+    }
+}
+
+test "receiver settings read sends handshake then five chunks" {
+    provide { ScriptedIo } {
+        let read = read_block()
+        let t = ScriptedTransport.new()
+        t = t.reply(frame(HANDSHAKE_RSP_AWAKE))
+        t = t.reply(reply_with(frame(RX_OP05_1), read[0..1]))
+        t = t.reply(reply_with(frame(RX_OP05_24_0), read[0..24]))
+        t = t.reply(reply_with(frame(RX_OP05_24_24), read[24..48]))
+        t = t.reply(reply_with(frame(RX_OP05_24_48), read[48..72]))
+        t = t.reply(reply_with(frame(RX_OP05_14_72), read[72..86]))
+        let link = Link.for_link(move t, LinkKind.Receiver)
+        assert link.read_settings()?.bytes == read
+        let expected: Vec<[u8; 64]> = [
+            frame(HANDSHAKE_REQ), frame(RX_OP05_1), frame(RX_OP05_24_0),
+            frame(RX_OP05_24_24), frame(RX_OP05_24_48), frame(RX_OP05_14_72),
+        ]
+        assert link.scripted_writes() == expected
+        assert link.scripted_pending_reads() == 0u64
+    }
+}
+
+priv fn receiver_read_all_script() -> ScriptedTransport {
+    let desc = descriptor()
+    let km = keymap_read_block()
+    let read = read_block()
+    let t = ScriptedTransport.new()
+    t = t.reply(frame(HANDSHAKE_RSP_AWAKE)).reply(frame(OP01))
+    t = t.reply(reply_with(frame(RX_OP03_24), desc[0..24]))
+    t = t.reply(reply_with(frame(RX_OP03_10_24), desc[24..34]))
+    t = t.reply(reply_with(frame(RX_OP07_24_0), km[0..24]))
+    t = t.reply(reply_with(frame(RX_OP07_24_24), km[24..48]))
+    t = t.reply(reply_with(frame(RX_OP07_24_48), km[48..72]))
+    t = t.reply(reply_with(frame(RX_OP07_24_72), km[72..96]))
+    t = t.reply(reply_with(frame(RX_OP07_24_96), km[96..120]))
+    t = t.reply(reply_with(frame(RX_OP07_6_120), km[120..126]))
+    t = t.reply(frame(OP02)).reply(frame(HANDSHAKE_RSP_AWAKE))
+    t = t.reply(reply_with(frame(RX_OP05_1), read[0..1]))
+    t = t.reply(reply_with(frame(RX_OP05_24_0), read[0..24]))
+    t = t.reply(reply_with(frame(RX_OP05_24_24), read[24..48]))
+    t = t.reply(reply_with(frame(RX_OP05_24_48), read[48..72]))
+    t = t.reply(reply_with(frame(RX_OP05_14_72), read[72..86]))
+    t
+}
+
+test "receiver keymap read sends handshake begin six chunks end" {
+    provide { ScriptedIo } {
+        let km = keymap_read_block()
+        let t = ScriptedTransport.new()
+        t = t.reply(frame(HANDSHAKE_RSP_AWAKE)).reply(frame(OP01))
+        t = t.reply(reply_with(frame(RX_OP07_24_0), km[0..24]))
+        t = t.reply(reply_with(frame(RX_OP07_24_24), km[24..48]))
+        t = t.reply(reply_with(frame(RX_OP07_24_48), km[48..72]))
+        t = t.reply(reply_with(frame(RX_OP07_24_72), km[72..96]))
+        t = t.reply(reply_with(frame(RX_OP07_24_96), km[96..120]))
+        t = t.reply(reply_with(frame(RX_OP07_6_120), km[120..126]))
+        t = t.reply(frame(OP02))
+        let link = Link.for_link(move t, LinkKind.Receiver)
+        assert link.read_keymap()?.bytes == km
+        let expected: Vec<[u8; 64]> = [
+            frame(HANDSHAKE_REQ), frame(OP01), frame(RX_OP07_24_0),
+            frame(RX_OP07_24_24), frame(RX_OP07_24_48), frame(RX_OP07_24_72),
+            frame(RX_OP07_24_96), frame(RX_OP07_6_120), frame(OP02),
+        ]
+        assert link.scripted_writes() == expected
+        assert link.scripted_pending_reads() == 0u64
+    }
+}
+
+test "receiver read all sends captured mode2 sequence" {
+    provide { ScriptedIo } {
+        let t = receiver_read_all_script()
+        let link = Link.for_link(move t, LinkKind.Receiver)
+        let snap = link.read_all()?
+        assert snap.descriptor.bytes == descriptor()
+        assert snap.keymap.bytes == keymap_read_block()
+        assert snap.settings.bytes == read_block()
+        let expected: Vec<[u8; 64]> = [
+            frame(HANDSHAKE_REQ), frame(OP01), frame(RX_OP03_24),
+            frame(RX_OP03_10_24), frame(RX_OP07_24_0), frame(RX_OP07_24_24),
+            frame(RX_OP07_24_48), frame(RX_OP07_24_72), frame(RX_OP07_24_96),
+            frame(RX_OP07_6_120), frame(OP02), frame(HANDSHAKE_REQ),
+            frame(RX_OP05_1), frame(RX_OP05_24_0), frame(RX_OP05_24_24),
+            frame(RX_OP05_24_48), frame(RX_OP05_14_72),
+        ]
+        assert link.scripted_writes() == expected
+        let timeouts = link.scripted_timeouts()
+        assert timeouts.len() == 17u64
+        for i in 0..17u64 { assert timeouts[i] == 5000i32 }
+        assert link.scripted_pending_reads() == 0u64
+    }
+}
+
+test "receiver write settings sends captured handshake groups" {
+    provide { ScriptedIo } {
+        let wire = rx_write_block()
+        let block = m725.protocol.SettingsBlock.from_bytes(wire)
+        assert block.write_bytes() == wire
+        let chunks = m725.protocol.write_settings_chunks_for(wire, .Receiver)
+        assert chunks.len() == 4u64
+        assert chunks[0] == reply_with(frame("04CA020618000000"), wire[0..24])
+        assert chunks[1] == reply_with(frame("04E3030618180000"), wire[24..48])
+        assert chunks[2] == reply_with(frame("0410050618300000"), wire[48..72])
+        assert chunks[3] == reply_with(frame("047600060E480000"), wire[72..86])
+        let t = ScriptedTransport.new()
+        t = t.reply(frame(HANDSHAKE_RSP_AWAKE)).reply(frame(OP01))
+        t = t.reply(frame(HANDSHAKE_RSP_AWAKE))
+        t = t.reply(chunks[0]).reply(chunks[1]).reply(chunks[2]).reply(chunks[3])
+        t = t.reply(frame(HANDSHAKE_RSP_AWAKE)).reply(frame(OP02))
+        let link = Link.for_link(move t, LinkKind.Receiver)
+        link.write_settings(block)?
+        let expected: Vec<[u8; 64]> = [
+            frame(HANDSHAKE_REQ), frame(OP01), frame(HANDSHAKE_REQ),
+            chunks[0], chunks[1], chunks[2], chunks[3],
+            frame(HANDSHAKE_REQ), frame(OP02),
+        ]
+        assert link.scripted_writes() == expected
+        let timeouts = link.scripted_timeouts()
+        assert timeouts.len() == 9u64
+        for i in 0..9u64 { assert timeouts[i] == 5000i32 }
+        assert link.scripted_pending_reads() == 0u64
+    }
+}
+
+test "receiver write keymap sends two descriptor preludes and six chunks" {
+    provide { ScriptedIo, std.sys.Clock.Fixed } {
+        let km = m725.protocol.KeyMapBlock.from_bytes(keymap_read_block())
+        km.set_code(3u64, 0x100100u32)?
+        assert km.bytes[9] == 0x10u8 && km.bytes[10] == 0x01u8 && km.bytes[11] == 0x00u8
+        let chunks = m725.protocol.write_keymap_chunks_for(km.bytes, .Receiver)
+        assert chunks.len() == 6u64
+        assert chunks[0] == reply_with(frame("0438020918000000"), km.bytes[0..24])
+        assert chunks[1] == reply_with(frame("0439000918180000"), km.bytes[24..48])
+        assert chunks[2] == reply_with(frame("0451000918300000"), km.bytes[48..72])
+        assert chunks[3] == reply_with(frame("0469000918480000"), km.bytes[72..96])
+        assert chunks[4] == reply_with(frame("0481000918600000"), km.bytes[96..120])
+        assert chunks[5] == reply_with(frame("0487000906780000"), km.bytes[120..126])
+        let desc = descriptor()
+        let t = ScriptedTransport.new()
+        t = t.reply(frame(HANDSHAKE_RSP_AWAKE))
+        t = t.reply(reply_with(frame(RX_OP03_24), desc[0..24]))
+        t = t.reply(reply_with(frame(RX_OP03_10_24), desc[24..34]))
+        t = t.reply(frame(HANDSHAKE_RSP_AWAKE))
+        t = t.reply(reply_with(frame(RX_OP03_24), desc[0..24]))
+        t = t.reply(reply_with(frame(RX_OP03_10_24), desc[24..34]))
+        t = t.reply(frame(HANDSHAKE_RSP_AWAKE)).reply(frame(OP01))
+        t = t.reply(frame(HANDSHAKE_RSP_AWAKE))
+        t = t.reply(chunks[0]).reply(chunks[1]).reply(chunks[2])
+        t = t.reply(chunks[3]).reply(chunks[4]).reply(chunks[5])
+        t = t.reply(frame(HANDSHAKE_RSP_AWAKE)).reply(frame(OP02))
+        let link = Link.for_link(move t, LinkKind.Receiver)
+        link.write_keymap(km)?
+        let expected: Vec<[u8; 64]> = [
+            frame(HANDSHAKE_REQ), frame(RX_OP03_24), frame(RX_OP03_10_24),
+            frame(HANDSHAKE_REQ), frame(RX_OP03_24), frame(RX_OP03_10_24),
+            frame(HANDSHAKE_REQ), frame(OP01), frame(HANDSHAKE_REQ),
+            chunks[0], chunks[1], chunks[2], chunks[3], chunks[4], chunks[5],
+            frame(HANDSHAKE_REQ), frame(OP02),
+        ]
+        assert link.scripted_writes() == expected
+        let timeouts = link.scripted_timeouts()
+        assert timeouts.len() == 17u64
+        for i in 0..17u64 { assert timeouts[i] == 5000i32 }
+        assert link.scripted_pending_reads() == 0u64
+        let joined: Vec<u8> = []
+        let writes = link.scripted_writes()
+        for i in 9..15u64 {
+            let req = m725.protocol.parse_request(writes[i])?
+            for j in 0..req.len.to_u64() { joined.push(req.payload[j]) }
+        }
+        assert joined.len() == 126u64
+        for i in 0..126u64 { assert joined[i] == km.bytes[i] }
+    }
+}
+
+test "receiver asleep handshake stops reads before any command" {
+    provide { ScriptedIo, std.sys.Clock.Fixed } {
+        let want = SessionError.HandshakeRejected { reply: 0x00u8 }
+        let expected: Vec<[u8; 64]> = [frame(HANDSHAKE_REQ)]
+
+        let t1 = ScriptedTransport.new().reply(frame(HANDSHAKE_RSP_ASLEEP))
+        let l1 = Link.for_link(move t1, LinkKind.Receiver)
+        assert (try l1.read_descriptor()) == .Err(want.clone())
+        assert l1.scripted_writes() == expected
+        assert l1.scripted_pending_reads() == 0u64
+
+        let t2 = ScriptedTransport.new().reply(frame(HANDSHAKE_RSP_ASLEEP))
+        let l2 = Link.for_link(move t2, LinkKind.Receiver)
+        assert (try l2.read_settings()) == .Err(want.clone())
+        assert l2.scripted_writes() == expected
+        assert l2.scripted_pending_reads() == 0u64
+
+        let t3 = ScriptedTransport.new().reply(frame(HANDSHAKE_RSP_ASLEEP))
+        let l3 = Link.for_link(move t3, LinkKind.Receiver)
+        assert (try l3.read_keymap()) == .Err(want.clone())
+        assert l3.scripted_writes() == expected
+        assert l3.scripted_pending_reads() == 0u64
+
+        let t4 = ScriptedTransport.new().reply(frame(HANDSHAKE_RSP_ASLEEP))
+        let l4 = Link.for_link(move t4, LinkKind.Receiver)
+        assert (try l4.read_all()) == .Err(want.clone())
+        assert l4.scripted_writes() == expected
+        assert l4.scripted_pending_reads() == 0u64
+    }
+}
+
+test "receiver asleep handshake stops writes before begin" {
+    provide { ScriptedIo, std.sys.Clock.Fixed } {
+        let want = SessionError.HandshakeRejected { reply: 0x00u8 }
+        let expected: Vec<[u8; 64]> = [frame(HANDSHAKE_REQ)]
+        let block = m725.protocol.SettingsBlock.from_bytes(read_block())
+        let t1 = ScriptedTransport.new().reply(frame(HANDSHAKE_RSP_ASLEEP))
+        let l1 = Link.for_link(move t1, LinkKind.Receiver)
+        assert (try l1.write_settings(block)) == .Err(want.clone())
+        assert l1.scripted_writes() == expected
+        assert l1.scripted_pending_reads() == 0u64
+
+        let km = m725.protocol.KeyMapBlock.from_bytes(keymap_read_block())
+        let t2 = ScriptedTransport.new().reply(frame(HANDSHAKE_RSP_ASLEEP))
+        let l2 = Link.for_link(move t2, LinkKind.Receiver)
+        assert (try l2.write_keymap(km)) == .Err(want.clone())
+        assert l2.scripted_writes() == expected
+        assert l2.scripted_pending_reads() == 0u64
+    }
+}
+
+test "receiver failed write chunk aborts without later handshake or end" {
+    provide { ScriptedIo } {
+        let block = m725.protocol.SettingsBlock.from_bytes(rx_write_block())
+        let chunks = m725.protocol.write_settings_chunks_for(block.write_bytes(), .Receiver)
+        let t = ScriptedTransport.new()
+        t = t.reply(frame(HANDSHAKE_RSP_AWAKE)).reply(frame(OP01))
+        t = t.reply(frame(HANDSHAKE_RSP_AWAKE)).reply(chunks[0])
+        t = t.fail_read(.Timeout).fail_read(.Timeout).fail_read(.Timeout)
+        let link = Link.for_link(move t, LinkKind.Receiver)
+        assert (try link.write_settings(block)) == .Err(.Timeout)
+        let writes = link.scripted_writes()
+        assert writes.len() == 7u64
+        assert writes[0] == frame(HANDSHAKE_REQ)
+        assert writes[1] == frame(OP01)
+        assert writes[2] == frame(HANDSHAKE_REQ)
+        assert writes[3] == chunks[0]
+        for i in 4..7u64 { assert writes[i] == chunks[1] }
+        assert !writes.contains(frame(OP02))
+        assert !writes.contains(chunks[2])
+        assert !writes.contains(chunks[3])
+        let handshakes: u64 = 0
+        for i in 0..writes.len() {
+            if writes[i] == frame(HANDSHAKE_REQ) { handshakes = handshakes + 1u64 }
+        }
+        assert handshakes == 2u64
+        assert link.scripted_pending_reads() == 0u64
+    }
+}
+
+test "receiver failed keymap chunk aborts without later handshake or end" {
+    provide { ScriptedIo, std.sys.Clock.Fixed } {
+        let km = m725.protocol.KeyMapBlock.from_bytes(keymap_read_block())
+        km.set_code(3u64, 0x100100u32)?
+        let chunks = m725.protocol.write_keymap_chunks_for(km.bytes, .Receiver)
+        let desc = descriptor()
+        let t = ScriptedTransport.new()
+        t = t.reply(frame(HANDSHAKE_RSP_AWAKE))
+        t = t.reply(reply_with(frame(RX_OP03_24), desc[0..24]))
+        t = t.reply(reply_with(frame(RX_OP03_10_24), desc[24..34]))
+        t = t.reply(frame(HANDSHAKE_RSP_AWAKE))
+        t = t.reply(reply_with(frame(RX_OP03_24), desc[0..24]))
+        t = t.reply(reply_with(frame(RX_OP03_10_24), desc[24..34]))
+        t = t.reply(frame(HANDSHAKE_RSP_AWAKE)).reply(frame(OP01))
+        t = t.reply(frame(HANDSHAKE_RSP_AWAKE)).reply(chunks[0])
+        t = t.fail_read(.Timeout).fail_read(.Timeout).fail_read(.Timeout)
+        let link = Link.for_link(move t, LinkKind.Receiver)
+        assert (try link.write_keymap(km)) == .Err(.Timeout)
+        let writes = link.scripted_writes()
+        assert writes.len() == 13u64
+        assert writes[0] == frame(HANDSHAKE_REQ)
+        assert writes[1] == frame(RX_OP03_24)
+        assert writes[2] == frame(RX_OP03_10_24)
+        assert writes[3] == frame(HANDSHAKE_REQ)
+        assert writes[4] == frame(RX_OP03_24)
+        assert writes[5] == frame(RX_OP03_10_24)
+        assert writes[6] == frame(HANDSHAKE_REQ)
+        assert writes[7] == frame(OP01)
+        assert writes[8] == frame(HANDSHAKE_REQ)
+        assert writes[9] == chunks[0]
+        for i in 10..13u64 { assert writes[i] == chunks[1] }
+        assert !writes.contains(chunks[2])
+        assert !writes.contains(frame(OP02))
+        let handshakes: u64 = 0
+        for i in 0..writes.len() {
+            if writes[i] == frame(HANDSHAKE_REQ) { handshakes = handshakes + 1u64 }
+        }
+        assert handshakes == 4u64
+        assert link.scripted_pending_reads() == 0u64
+    }
+}
+
+test "receiver link rejects wired shapes and wired link rejects opAA" {
+    provide { ScriptedIo } {
+        let rx = Link.for_link(move ScriptedTransport.new(), LinkKind.Receiver)
+        let wired_desc = m725.protocol.read_descriptor()
+        assert (try rx.transact(wired_desc)) == .Err(.UnsupportedShape { opcode: 0x03u8, len: 34u8, offset: 0u16 })
+        assert rx.scripted_writes().len() == 0u64
+        assert rx.scripted_pending_reads() == 0u64
+
+        let ws = m725.protocol.read_settings_chunks_for(.Wired)
+        assert (try rx.transact(ws[1])) == .Err(.UnsupportedShape { opcode: 0x05u8, len: 56u8, offset: 0u16 })
+        assert rx.scripted_writes().len() == 0u64
+
+        let wired = Link.new(move ScriptedTransport.new())
+        let hs = m725.protocol.handshake()
+        assert (try wired.transact(hs)) == .Err(.UnsupportedShape { opcode: 0xAAu8, len: 0u8, offset: 0u16 })
+        assert wired.scripted_writes().len() == 0u64
+        assert wired.scripted_pending_reads() == 0u64
+
+        let rd = m725.protocol.read_descriptor_for(.Receiver)
+        assert (try wired.transact(rd[0])) == .Err(.UnsupportedShape { opcode: 0x03u8, len: 24u8, offset: 0u16 })
+        assert wired.scripted_writes().len() == 0u64
+    }
+}
+
+test "retry while waking retries receiver wake errors then succeeds" {
+    provide { std.sys.Clock.Fixed } {
+        let calls: u64 = 0
+        let retries: Vec<SessionError> = []
+        let out: Result<u8, SessionError> = retry_while_waking(
+            LinkKind.Receiver,
+            5_000_000_000u64,
+            0u64,
+            { err => retries.push(err.clone()) },
+            { =>
+                calls = calls + 1u64
+                if calls == 1u64 {
+                    op_err(SessionError.HandshakeRejected { reply: 0x00u8 })
+                } else {
+                    op_ok(7u8)
+                }
+            },
+        )
+        assert out == .Ok(7u8)
+        assert calls == 2u64
+        assert retries.len() == 1u64
+        assert retries[0] == SessionError.HandshakeRejected { reply: 0x00u8 }
+
+        let t_calls: u64 = 0
+        let t_out: Result<u8, SessionError> = retry_while_waking(
+            LinkKind.Receiver,
+            5_000_000_000u64,
+            0u64,
+            { _ => () },
+            { =>
+                t_calls = t_calls + 1u64
+                if t_calls == 1u64 {
+                    op_err(SessionError.Timeout)
+                } else {
+                    op_ok(9u8)
+                }
+            },
+        )
+        assert t_out == .Ok(9u8)
+        assert t_calls == 2u64
+    }
+}
+
+test "retry while waking does not retry wired wake errors" {
+    provide { std.sys.Clock.Fixed } {
+        let h_err = SessionError.HandshakeRejected { reply: 0u8 }
+        let h_calls: u64 = 0
+        let h_retries: u64 = 0
+        let h_out: Result<u8, SessionError> = retry_while_waking(
+            LinkKind.Wired, 5_000_000_000u64, 0u64,
+            { _ => h_retries = h_retries + 1u64 },
+            { =>
+                h_calls = h_calls + 1u64
+                op_err(h_err.clone())
+            },
+        )
+        assert h_out == .Err(SessionError.HandshakeRejected { reply: 0u8 })
+        assert h_calls == 1u64 && h_retries == 0u64
+
+        let t_calls: u64 = 0
+        let t_retries: u64 = 0
+        let t_out: Result<u8, SessionError> = retry_while_waking(
+            LinkKind.Wired, 5_000_000_000u64, 0u64,
+            { _ => t_retries = t_retries + 1u64 },
+            { =>
+                t_calls = t_calls + 1u64
+                op_err(SessionError.Timeout)
+            },
+        )
+        assert t_out == .Err(SessionError.Timeout)
+        assert t_calls == 1u64 && t_retries == 0u64
+    }
+}
+
+test "retry while waking stops on device status or expired deadline" {
+    provide { std.sys.Clock.Fixed } {
+        let s_calls: u64 = 0
+        let s_retries: u64 = 0
+        let s_out: Result<u8, SessionError> = retry_while_waking(
+            LinkKind.Receiver, 5_000_000_000u64, 0u64,
+            { _ => s_retries = s_retries + 1u64 },
+            { =>
+                s_calls = s_calls + 1u64
+                op_err(SessionError.DeviceStatus { status: 0xFFu8 })
+            },
+        )
+        assert s_out == .Err(SessionError.DeviceStatus { status: 0xFFu8 })
+        assert s_calls == 1u64 && s_retries == 0u64
+
+        let d_calls: u64 = 0
+        let d_retries: u64 = 0
+        let d_out: Result<u8, SessionError> = retry_while_waking(
+            LinkKind.Receiver, 0u64, 1u64,
+            { _ => d_retries = d_retries + 1u64 },
+            { =>
+                d_calls = d_calls + 1u64
+                if d_calls == 1u64 {
+                    op_err(SessionError.HandshakeRejected { reply: 0u8 })
+                } else {
+                    op_ok(99u8)
+                }
+            },
+        )
+        assert d_out == .Err(SessionError.HandshakeRejected { reply: 0u8 })
+        assert d_calls == 1u64 && d_retries == 0u64
+    }
+}
+
+test "is wake retryable matches the receiver wake error set" {
+    assert is_wake_retryable(LinkKind.Receiver, SessionError.HandshakeRejected { reply: 0u8 })
+    assert is_wake_retryable(LinkKind.Receiver, SessionError.Timeout)
+    assert !is_wake_retryable(LinkKind.Receiver, SessionError.DeviceStatus { status: 1u8 })
+    assert !is_wake_retryable(LinkKind.Wired, SessionError.HandshakeRejected { reply: 0u8 })
+    assert !is_wake_retryable(LinkKind.Wired, SessionError.Timeout)
+}
+
+const WIRED_MACRO_PAYLOAD: str = "AA 55 26 00 01 00 5C 00 43 00 3A 00 5C 00 55 00 12 00 04 00 72 00 6D 00 81 01 A6 01 01 01 CB 00 81 02 00 00 01 02"
+const M04_A: str = "AA 55 34 00 02 00 7A 04 00 00 00 00 00 00 00 00 14 00 20 00 02 00 7A 04 "
+const M04_B: str = "C5 01 8A 04 AD 05 0A 04 04 00 00 00 7D 00 8A 05 07 04 0A 05 8C 00 8A 06 "
+const M04_C: str = "00 00 0A 06"
+
+priv fn m04_payload() -> Vec<u8> {
+    hex(std.text.concat(std.text.concat(M04_A, M04_B), M04_C))
+}
+
+test "wired upload macros sends captured single packet sequence" {
+    provide { ScriptedIo, std.sys.Clock.Fixed } {
+        let payload = hex(WIRED_MACRO_PAYLOAD)
+        let chunks = m725.protocol.write_macro_chunks_for(payload.view_of(), .Wired)?
+        let expected_frame = reply_with(frame("045C061526000000"), payload.view_of())
+        assert chunks[0] == expected_frame
+        let t = ScriptedTransport.new()
+        t = t.reply(frame(OP03_RSP)).reply(frame(OP01))
+        t = t.reply(expected_frame).reply(frame(OP02))
+        let link = Link.new(move t)
+        link.upload_macros(payload.view_of())?
+        let expected: Vec<[u8; 64]> = [
+            frame(OP03_REQ), frame(OP01), expected_frame, frame(OP02),
+        ]
+        assert link.scripted_writes() == expected
+        let timeouts = link.scripted_timeouts()
+        assert timeouts.len() == 4u64
+        for i in 0..4u64 { assert timeouts[i] == 1000i32 }
+        assert link.scripted_pending_reads() == 0u64
+    }
+}
+
+test "receiver upload macros sends captured 24 byte chunk sequence" {
+    provide { ScriptedIo, std.sys.Clock.Fixed } {
+        let payload = m04_payload()
+        assert payload.len() == 52u64
+        let chunks = m725.protocol.write_macro_chunks_for(payload.view_of(), .Receiver)?
+        assert chunks.len() == 3u64
+        assert chunks[0] == reply_with(frame("0494021518000000"), payload[0..24])
+        assert chunks[1] == reply_with(frame("049F041518180000"), payload[24..48])
+        assert chunks[2] == reply_with(frame("0459001504300000"), payload[48..52])
+        let desc = descriptor()
+        let t = ScriptedTransport.new()
+        t = t.reply(frame(HANDSHAKE_RSP_AWAKE))
+        t = t.reply(reply_with(frame(RX_OP03_24), desc[0..24]))
+        t = t.reply(reply_with(frame(RX_OP03_10_24), desc[24..34]))
+        t = t.reply(frame(HANDSHAKE_RSP_AWAKE)).reply(frame(OP01))
+        t = t.reply(frame(HANDSHAKE_RSP_AWAKE))
+        t = t.reply(chunks[0]).reply(chunks[1]).reply(chunks[2])
+        t = t.reply(frame(HANDSHAKE_RSP_AWAKE)).reply(frame(OP02))
+        let link = Link.for_link(move t, LinkKind.Receiver)
+        link.upload_macros(payload.view_of())?
+        let expected: Vec<[u8; 64]> = [
+            frame(HANDSHAKE_REQ), frame(RX_OP03_24), frame(RX_OP03_10_24),
+            frame(HANDSHAKE_REQ), frame(OP01), frame(HANDSHAKE_REQ),
+            chunks[0], chunks[1], chunks[2],
+            frame(HANDSHAKE_REQ), frame(OP02),
+        ]
+        assert link.scripted_writes() == expected
+        let timeouts = link.scripted_timeouts()
+        assert timeouts.len() == 11u64
+        for i in 0..11u64 { assert timeouts[i] == 5000i32 }
+        assert link.scripted_pending_reads() == 0u64
+    }
+}
+
+test "upload macros limits are refused before any io" {
+    provide { ScriptedIo, std.sys.Clock.Fixed } {
+        let wired = Link.new(move ScriptedTransport.new())
+        let too_big = [0u8; 57]
+        let want_big = SessionError.Macro(m725.protocol.MacroChunkError.WiredTooLong { len: 57u64, max: 56u64 })
+        assert (try wired.upload_macros(too_big)) == .Err(want_big)
+        assert wired.scripted_writes().len() == 0u64
+        assert wired.scripted_pending_reads() == 0u64
+
+        let receiver = Link.for_link(move ScriptedTransport.new(), LinkKind.Receiver)
+        let empty: Vec<u8> = []
+        let want_empty = SessionError.Macro(m725.protocol.MacroChunkError.Empty)
+        assert (try receiver.upload_macros(empty.view_of())) == .Err(want_empty.clone())
+        assert receiver.scripted_writes().len() == 0u64
+        assert (try wired.upload_macros(empty.view_of())) == .Err(want_empty)
+        assert wired.scripted_writes().len() == 0u64
+    }
+}
+
+test "receiver failed macro chunk aborts without later handshake or end" {
+    provide { ScriptedIo, std.sys.Clock.Fixed } {
+        let payload = m04_payload()
+        let chunks = m725.protocol.write_macro_chunks_for(payload.view_of(), .Receiver)?
+        let desc = descriptor()
+        let t = ScriptedTransport.new()
+        t = t.reply(frame(HANDSHAKE_RSP_AWAKE))
+        t = t.reply(reply_with(frame(RX_OP03_24), desc[0..24]))
+        t = t.reply(reply_with(frame(RX_OP03_10_24), desc[24..34]))
+        t = t.reply(frame(HANDSHAKE_RSP_AWAKE)).reply(frame(OP01))
+        t = t.reply(frame(HANDSHAKE_RSP_AWAKE)).reply(chunks[0])
+        t = t.fail_read(.Timeout).fail_read(.Timeout).fail_read(.Timeout)
+        let link = Link.for_link(move t, LinkKind.Receiver)
+        assert (try link.upload_macros(payload.view_of())) == .Err(.Timeout)
+        let writes = link.scripted_writes()
+        assert writes.len() == 10u64
+        assert writes[6] == chunks[0]
+        for i in 7..10u64 { assert writes[i] == chunks[1] }
+        assert !writes.contains(chunks[2])
+        assert !writes.contains(frame(OP02))
+        let handshakes: u64 = 0
+        for i in 0..writes.len() {
+            if writes[i] == frame(HANDSHAKE_REQ) { handshakes = handshakes + 1u64 }
+        }
+        assert handshakes == 3u64
+        assert link.scripted_pending_reads() == 0u64
+    }
+}
+
+test "receiver asleep handshake stops upload before op03" {
+    provide { ScriptedIo, std.sys.Clock.Fixed } {
+        let payload = m04_payload()
+        let t = ScriptedTransport.new().reply(frame(HANDSHAKE_RSP_ASLEEP))
+        let link = Link.for_link(move t, LinkKind.Receiver)
+        assert (try link.upload_macros(payload.view_of())) == .Err(.HandshakeRejected { reply: 0x00u8 })
+        let expected: Vec<[u8; 64]> = [frame(HANDSHAKE_REQ)]
+        assert link.scripted_writes() == expected
+        assert link.scripted_pending_reads() == 0u64
+    }
+}

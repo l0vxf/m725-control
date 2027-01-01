@@ -1,0 +1,25 @@
+Package {
+    name: "m725.device"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "m725.protocol" }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: [
+            "HidD_*",
+            "HidP_*",
+            "SetupDi*",
+            "CreateFileW",
+            "ReadFile",
+            "WriteFile",
+            "CreateEventW",
+            "WaitForSingleObject",
+            "GetOverlappedResult",
+            "CancelIoEx",
+            "CloseHandle",
+            "GetLastError",
+        ]
+        windows: Link { libs: ["hid", "setupapi", "kernel32"] }
+    } }
+}

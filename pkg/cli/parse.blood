@@ -1,0 +1,432 @@
+namespace m725.cli
+
+// Pure CLI parsing helpers: hex, colours, sleep fields, key actions, macro
+// references.
+
+/// Error message carried by CLI pure-logic failures.
+@derive(Eq, Show)
+pub struct CliError {
+    pub message: str
+}
+
+pub fn CliError.message(e: CliError) -> str {
+    e.message.clone()
+}
+
+pub fn err(message: str) -> CliError {
+    CliError { message: message.clone() }
+}
+
+pub fn hex_upper_byte(b: u8) -> str {
+    m725.protocol.hex2(b)
+}
+
+pub fn hex_upper_u16(v: u16) -> str {
+    std.text.fmt_hex_u64_upper(v.to_u64(), 4)
+}
+
+pub fn hex_upper_u24(v: u32) -> str {
+    std.text.fmt_hex_u64_upper(v.to_u64(), 6)
+}
+
+pub fn hex_lower_byte(b: u8) -> str {
+    std.text.ascii_lower_str(std.text.fmt_hex_u64_upper(b.to_u64(), 2))
+}
+
+/// Lowercase hex without separators (backup file format).
+pub fn hex_lower(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes {
+        out.push(hex_lower_byte(b))
+    }
+    out
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10u8)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10u8)
+    } else {
+        .None
+    }
+}
+
+/// Parse exactly `n` bytes of hex. Whitespace is ignored.
+pub fn parse_hex_bytes(s: str, what: str, n: u64) -> Vec<u8> fails { CliError } {
+    let compact: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_space(b) {
+            compact.push(b)
+        }
+        i = i + 1
+    }
+    if compact.len() % 2 != 0 {
+        fail err("${what}: hex string has odd length ${compact.len()}")
+    }
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < compact.len() {
+        let hi_b = compact[at]
+        let lo_b = compact[at + 1]
+        match (hex_nibble(hi_b), hex_nibble(lo_b)) {
+            (.Some(hi), .Some(lo)) => out.push((hi << 4) | lo)
+            _ => {
+                let shown = std.text.from_utf8_lossy([hi_b, lo_b])
+                fail err("${what}: invalid hex byte ${std.text.fmt_quoted(shown)} at byte ${at / 2}")
+            }
+        }
+        at = at + 2
+    }
+    if out.len() != n {
+        fail err("${what}: expected ${n} bytes, got ${out.len()}")
+    }
+    out
+}
+
+pub fn parse_hex_2(s: str, what: str) -> [u8; 2] fails { CliError } {
+    let v = parse_hex_bytes(s, what, 2)?
+    let out: [u8; 2] = [0, 0]
+    for i in 0..2 {
+        out[i] = v[i]
+    }
+    out
+}
+
+pub fn parse_hex_3(s: str, what: str) -> [u8; 3] fails { CliError } {
+    let v = parse_hex_bytes(s, what, 3)?
+    let out: [u8; 3] = [0, 0, 0]
+    for i in 0..3 {
+        out[i] = v[i]
+    }
+    out
+}
+
+pub fn parse_hex_34(s: str, what: str) -> [u8; 34] fails { CliError } {
+    let v = parse_hex_bytes(s, what, 34)?
+    let out: [u8; 34] = [0; 34]
+    for i in 0..34 {
+        out[i] = v[i]
+    }
+    out
+}
+
+pub fn parse_hex_86(s: str, what: str) -> [u8; 86] fails { CliError } {
+    let v = parse_hex_bytes(s, what, 86)?
+    let out: [u8; 86] = [0; 86]
+    for i in 0..86 {
+        out[i] = v[i]
+    }
+    out
+}
+
+pub fn parse_hex_126(s: str, what: str) -> [u8; 126] fails { CliError } {
+    let v = parse_hex_bytes(s, what, 126)?
+    let out: [u8; 126] = [0; 126]
+    for i in 0..126 {
+        out[i] = v[i]
+    }
+    out
+}
+
+/// Parse a sleep field name (`bt-l1`, `bt-l2`, `2g4-l1`, `2g4-l2`).
+pub fn parse_sleep_field(input: str) -> m725.protocol.SleepField fails { CliError } {
+    match input {
+        "bt-l1" => .BtLevel1
+        "bt-l2" => .BtLevel2
+        "2g4-l1" => .G24Level1
+        "2g4-l2" => .G24Level2
+        other => fail err("unknown sleep field ${std.text.fmt_quoted(other)}; expected one of: bt-l1, bt-l2, 2g4-l1, 2g4-l2")
+    }
+}
+
+/// Parse an RRGGBB colour (optional leading `#`, surrounding whitespace ok).
+pub fn parse_rgb(s: str) -> [u8; 3] fails { CliError } {
+    let trimmed = s.trim()
+    let digits = std.text.strip_prefix(trimmed, "#") ?? trimmed
+    let rgb = parse_hex_3(digits, "RGB colour") catch {
+        e => fail err("${e.message()} (expected RRGGBB, e.g. FF8000)")
+    }
+    rgb
+}
+
+pub fn support_label(support: m725.protocol.Support) -> str {
+    match support {
+        .Confirmed => "confirmed"
+        .LiveTested => "live-tested"
+        .Experimental => "experimental"
+    }
+}
+
+priv fn unknown_keyboard_key_message(name: str) -> str {
+    "unknown keyboard key ${std.text.fmt_quoted(name)}; key names are exact lowercase names from the curated 106-key table (e.g. a, z, f12, enter, page-up, num-enter, application)"
+}
+
+priv fn parse_decimal_u64(text: str) -> Option<u64> {
+    if !is_all_ascii_digits(text) {
+        return .None
+    }
+    let parsed = std.text.parse_u64(text) catch { _ => return .None }
+    .Some(parsed)
+}
+
+priv fn is_all_ascii_digits(text: str) -> bool {
+    if text.len() == 0 {
+        return false
+    }
+    for i in 0..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_fire_part(s: str, part: str, what: str) -> u8 fails { CliError } {
+    if !is_all_ascii_digits(part) {
+        fail err("invalid fire action ${std.text.fmt_quoted(s)}: ${what} ${std.text.fmt_quoted(part)} is not a decimal number in 1..=255")
+    }
+    let value = parse_decimal_u64(part) ?? 256
+    if value > 255 {
+        fail err("invalid fire action ${std.text.fmt_quoted(s)}: ${what} ${std.text.fmt_quoted(part)} is outside 1..=255")
+    }
+    if value == 0 {
+        fail err("invalid fire action ${std.text.fmt_quoted(s)}: ${what} must be in 1..=255, got 0")
+    }
+    value.to_u8()
+}
+
+priv fn parse_fire_action(s: str, rest: str) -> m725.protocol.KeyAction fails { CliError } {
+    let parts = std.text.split(rest, ":")
+    if parts.len() != 2 {
+        fail err("invalid fire action ${std.text.fmt_quoted(s)}: expected fire:<interval>:<count> with decimal values in 1..=255 (e.g. fire:50:2)")
+    }
+    let interval_ms = parse_fire_part(s, parts[0], "interval")?
+    let count = parse_fire_part(s, parts[1], "count")?
+    m725.protocol.KeyAction.Fire { interval_ms, count }
+}
+
+priv fn parse_modifiers(s: str, mods_str: str) -> m725.protocol.KeyboardModifiers fails { CliError } {
+    let modifiers = m725.protocol.KeyboardModifiers.from_bits(0) ?? m725.protocol.KeyboardModifiers { bits: 0 }
+    let parts = std.text.split(mods_str, "+")
+    for part in parts {
+        let modifier = if part == "ctrl" {
+            m725.protocol.MOD_CTRL
+        } else if part == "shift" {
+            m725.protocol.MOD_SHIFT
+        } else if part == "alt" {
+            m725.protocol.MOD_ALT
+        } else if part == "win" {
+            m725.protocol.MOD_WIN
+        } else if part == "" {
+            fail err("invalid keyboard action ${std.text.fmt_quoted(s)}: empty modifier between '+' signs")
+        } else {
+            fail err("invalid keyboard action ${std.text.fmt_quoted(s)}: unknown modifier ${std.text.fmt_quoted(part)}; modifiers are ctrl, shift, alt, win")
+        }
+        if modifiers.contains(modifier) {
+            fail err("invalid keyboard action ${std.text.fmt_quoted(s)}: duplicate modifier ${std.text.fmt_quoted(part)}")
+        }
+        modifiers = modifiers.union(modifier)
+    }
+    modifiers
+}
+
+pub fn resolve_key_action(input: str) -> m725.protocol.KeyAction fails { CliError } {
+    let s = input.trim()
+    if s.len() == 0 {
+        fail err("empty key code; give a fixed name (e.g. left-click, dpi-cycle), fire:<interval>:<count>, key:<name>, <mods>+key:<name> or a supported 24-bit hex code")
+    }
+    for fixed in m725.protocol.FIXED_ACTIONS {
+        if fixed.name() == s {
+            return m725.protocol.KeyAction.Fixed(fixed)
+        }
+    }
+    if s.starts_with("fire:") {
+        let rest = std.text.strip_prefix(s, "fire:") ?? ""
+        return parse_fire_action(s, rest)?
+    }
+    if s.starts_with("key:") {
+        let key_name = std.text.strip_prefix(s, "key:") ?? ""
+        let key = match m725.protocol.keyboard_key_by_name(key_name) {
+            .Some(k) => k
+            .None => fail err(unknown_keyboard_key_message(key_name))
+        }
+        let modifiers = m725.protocol.KeyboardModifiers.from_bits(0) ?? m725.protocol.KeyboardModifiers { bits: 0 }
+        return m725.protocol.KeyAction.Keyboard { modifiers, key }
+    }
+    if s.contains("+key:") {
+        let at = std.text.find(s, "+key:") catch { _ => 0 }
+        let mods_str = s[0..at]
+        let key_name = s[at + 5..]
+        let modifiers = parse_modifiers(s, mods_str)?
+        let key = match m725.protocol.keyboard_key_by_name(key_name) {
+            .Some(k) => k
+            .None => fail err(unknown_keyboard_key_message(key_name))
+        }
+        return m725.protocol.KeyAction.Keyboard { modifiers, key }
+    }
+    return resolve_hex_key_action(s)?
+}
+
+priv fn all_hex_digits(text: str) -> bool {
+    if text.len() == 0 {
+        return false
+    }
+    for i in 0..text.len() {
+        if !std.text.is_ascii_hexdigit(text.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn resolve_hex_key_action(s: str) -> m725.protocol.KeyAction fails { CliError } {
+    let mut_digits: Option<str> = .None
+    if s.starts_with("0x") {
+        let rest = std.text.strip_prefix(s, "0x") ?? ""
+        if rest.len() == 0 {
+            fail err("invalid key code ${std.text.fmt_quoted(s)}: missing hex digits after 0x")
+        }
+        if !all_hex_digits(rest) {
+            fail err("invalid key code ${std.text.fmt_quoted(s)}: not a valid hex number")
+        }
+        mut_digits = .Some(rest)
+    } else if s.starts_with("0X") {
+        let rest = std.text.strip_prefix(s, "0X") ?? ""
+        if rest.len() == 0 {
+            fail err("invalid key code ${std.text.fmt_quoted(s)}: missing hex digits after 0x")
+        }
+        if !all_hex_digits(rest) {
+            fail err("invalid key code ${std.text.fmt_quoted(s)}: not a valid hex number")
+        }
+        mut_digits = .Some(rest)
+    } else if all_hex_digits(s) {
+        mut_digits = .Some(s.clone())
+    }
+    let digits = match mut_digits {
+        .Some(d) => d
+        .None => fail err("unknown key name ${std.text.fmt_quoted(s)}; expected a fixed action name (e.g. left-click, dpi-cycle, copy), fire:<interval>:<count>, key:<name>, <mods>+key:<name>, or a 24-bit hex code such as 0x130300")
+    }
+    let value: u64 = 0
+    for i in 0..digits.len() {
+        let nib = match hex_nibble(digits.byte(i)) {
+            .Some(n) => n
+            .None => fail err("invalid key code ${std.text.fmt_quoted(s)}: not a valid hex number")
+        }
+        value = value * 16 + nib.to_u64()
+        if value > 0xFFFFFFFF {
+            fail err("invalid key code ${std.text.fmt_quoted(s)}: not a valid hex number")
+        }
+    }
+    if value > 0xFFFFFF {
+        fail err("key code ${s} is outside the 24-bit range 0x000000..=0xFFFFFF")
+    }
+    let code = value.to_u32()
+    match m725.protocol.decode_key_action(code) {
+        .Some(action) => action
+        .None => fail err("key code 0x${hex_upper_u24(code)} is not a supported action (unknown, macro, or unsupported code); it cannot be written")
+    }
+}
+
+pub fn action_write_allowed(action: m725.protocol.KeyAction, experimental: bool) -> bool {
+    m725.protocol.action_support(action) == .Confirmed || experimental
+}
+
+pub fn key_action_error_debug(e: m725.protocol.KeyActionError) -> str {
+    match e {
+        .FireZeroInterval => "FireZeroInterval"
+        .FireZeroCount => "FireZeroCount"
+        .KeyboardModifierBits(bits) => "KeyboardModifierBits(${bits})"
+        .KeyboardUsage(usage) => "KeyboardUsage(${usage})"
+    }
+}
+
+pub fn keymap_error_debug(e: m725.protocol.KeyMapError) -> str {
+    match e {
+        .InvalidRecordIndex(index) => "InvalidRecordIndex(${index})"
+        .CodeOutOfRange(code) => "CodeOutOfRange(${code})"
+    }
+}
+
+pub fn record_description(code: u32) -> str {
+    let empty: Vec<m725.protocol.Macro> = []
+    record_description_with_library(code, empty)
+}
+
+pub fn record_description_with_library(code: u32, library: [m725.protocol.Macro]) -> str {
+    if code == 0 {
+        return "empty"
+    }
+    match m725.protocol.macro_ref_display(code, library) {
+        .Some(display) => return "0x${hex_upper_u24(code)} ${display}"
+        .None => {}
+    }
+    match m725.protocol.decode_key_action(code) {
+        .Some(action) => {
+            let shown = m725.protocol.action_display(action.clone())
+            let support = support_label(m725.protocol.action_support(action))
+            "0x${hex_upper_u24(code)} ${shown} (${support})"
+        }
+        .None => "0x${hex_upper_u24(code)} unknown"
+    }
+}
+
+pub fn resolve_macro_code(input: str, library: [m725.protocol.Macro]) -> m725.protocol.MacroRef fails { CliError } {
+    let s = input.trim()
+    let usage = "expected macro:<index>:<mode>[:<rate>] with mode regular, stop, down, immediate or times:<1..=255>"
+    if !s.starts_with("macro:") {
+        fail err("not a macro code: ${std.text.fmt_quoted(s)} (${usage})")
+    }
+    let rest = std.text.strip_prefix(s, "macro:") ?? ""
+    let parts = std.text.split(rest, ":")
+    if parts.len() < 2 || parts.len() > 3 {
+        fail err("invalid macro code ${std.text.fmt_quoted(s)}: ${usage}")
+    }
+    let index = match parse_decimal_u64(parts[0]) {
+        .Some(v) if v <= 255 => v.to_u8()
+        _ => fail err("invalid macro index ${std.text.fmt_quoted(parts[0])} in ${std.text.fmt_quoted(s)}: expected 0..=255")
+    }
+    let mode = parts[1]
+    let has_rate = parts.len() == 3
+    let release: m725.protocol.MacroRelease = if mode == "times" {
+        if !has_rate {
+            fail err("macro code ${std.text.fmt_quoted(s)} uses mode times without a rate; use times:<1..=255>")
+        }
+        let rate = parts[2]
+        let count = match parse_decimal_u64(rate) {
+            .Some(v) if v <= 255 => v.to_u8()
+            _ => fail err("invalid repeat rate ${std.text.fmt_quoted(rate)} in ${std.text.fmt_quoted(s)}: expected 1..=255")
+        }
+        if count == 0 {
+            fail err("invalid repeat rate 0 in ${std.text.fmt_quoted(s)}: expected 1..=255")
+        }
+        m725.protocol.MacroRelease.Repeat(count)
+    } else if has_rate {
+        fail err("macro code ${std.text.fmt_quoted(s)}: release mode ${std.text.fmt_quoted(mode)} does not take a rate (only times:<1..=255> does)")
+    } else if mode == "regular" {
+        m725.protocol.MacroRelease.Regular
+    } else if mode == "stop" {
+        m725.protocol.MacroRelease.ReleaseStop
+    } else if mode == "down" {
+        m725.protocol.MacroRelease.PressDown
+    } else if mode == "immediate" {
+        m725.protocol.MacroRelease.ReleaseImmediately
+    } else {
+        fail err("invalid macro release mode ${std.text.fmt_quoted(mode)} in ${std.text.fmt_quoted(s)}; expected regular, stop, down, immediate or times:<1..=255>")
+    }
+    if library.len() == 0 {
+        fail err("macro index ${index} is not in the macro file: the file contains no macros")
+    }
+    if index.to_u64() >= library.len() {
+        fail err("macro index ${index} is not in the macro file (it has ${library.len()} macro(s), valid indices 0..=${library.len() - 1})")
+    }
+    m725.protocol.MacroRef { index, release }
+}
+
+pub fn macro_write_allowed(library: [m725.protocol.Macro], experimental: bool) -> bool {
+    !m725.protocol.macro_list_needs_experimental(library) || experimental
+}

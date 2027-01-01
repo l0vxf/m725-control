@@ -1,0 +1,312 @@
+namespace m725.gui
+
+// Backup files for the GUI: same v1 text format as `m725-cli backup`.
+// Backups are small text files in a per-user data directory; filenames carry
+// a UTC timestamp so the newest-first list is deterministic.
+
+@derive(Eq, Show)
+pub struct StoreError {
+    pub message: str
+}
+
+pub fn store_err(message: str) -> StoreError {
+    StoreError { message: message.clone() }
+}
+
+@derive(Eq, Show)
+pub struct BackupEntry {
+    pub path: str
+    pub file_name: str
+    pub stamp_key: Option<u64>
+    pub size_bytes: u64
+    pub readable: bool
+    pub summary: str
+}
+
+pub fn split_utc(unix_secs: u64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = (unix_secs / 86400).to_i64()
+    let rem = unix_secs % 86400
+    let hour = (rem / 3600).to_u32()
+    let minute = ((rem % 3600) / 60).to_u32()
+    let second = (rem % 60).to_u32()
+
+    // Howard Hinnant's civil_from_days, with day 0 = 1970-01-01.
+    let z = days + 719468
+    let era = if z >= 0 { z } else { z - 146096 } / 146097
+    let doe = (z - era * 146097).to_u64()
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe.to_i64() + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = (doy - (153 * mp + 2) / 5 + 1).to_u32()
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }).to_u32()
+    let year = if month <= 2 { y + 1 } else { y }
+    (year, month, day, hour, minute, second)
+}
+
+priv fn pad_u64(value: u64, width: u64) -> str {
+    let digits = "${value}"
+    let out = ""
+    if digits.len() < width {
+        for _ in 0..(width - digits.len()) {
+            out.push("0")
+        }
+    }
+    out.push(digits)
+    out
+}
+
+pub fn format_utc_stamp(unix_secs: u64) -> str {
+    let (y, m, d, hh, mm, ss) = split_utc(unix_secs)
+    "${pad_u64(y.to_u64(), 4)}${pad_u64(m.to_u64(), 2)}${pad_u64(d.to_u64(), 2)}-${pad_u64(hh.to_u64(), 2)}${pad_u64(mm.to_u64(), 2)}${pad_u64(ss.to_u64(), 2)}Z"
+}
+
+pub fn format_utc_display(unix_secs: u64) -> str {
+    let (y, m, d, hh, mm, ss) = split_utc(unix_secs)
+    "${pad_u64(y.to_u64(), 4)}-${pad_u64(m.to_u64(), 2)}-${pad_u64(d.to_u64(), 2)} ${pad_u64(hh.to_u64(), 2)}:${pad_u64(mm.to_u64(), 2)}:${pad_u64(ss.to_u64(), 2)} UTC"
+}
+
+pub fn summarize_backup(backup: m725.cli.Backup) -> str {
+    let polling = match backup.settings.polling() {
+        .Some(rate) => "${format_thousands(rate.hz().to_u32())} Hz"
+        .None => "Polling 0x${std.text.fmt_hex_u64_upper(backup.settings.polling_raw().to_u64(), 2)}"
+    }
+    let active = backup.settings.active_preset_index()
+    let active_text = if active.to_u64() < m725.protocol.PRESET_COUNT {
+        "Dpi${active.to_u64() + 1} active"
+    } else {
+        "Active preset ${active} invalid"
+    }
+    let enabled: u64 = 0
+    for i in 0..m725.protocol.PRESET_COUNT {
+        let preset = backup.settings.preset(i) catch { _ => continue }
+        if preset.is_enabled() {
+            enabled = enabled + 1
+        }
+    }
+    "${polling} · ${active_text} · ${enabled}/${m725.protocol.PRESET_COUNT} stages enabled"
+}
+
+// Write a backup under `dir` with a timestamped, collision-free filename.
+// Existing files are never overwritten.
+pub fn save_backup(dir: str, backup: m725.cli.Backup, now_unix_secs: u64) -> str needs { std.sys.Fs } fails { StoreError } {
+    std.sys.Fs.make_dir_all(dir) catch {
+        e => fail store_err("could not create backup folder \"${dir}\": ${e}")
+    }
+    let stamp = format_utc_stamp(now_unix_secs)
+    let text = m725.cli.Backup.to_text(backup)
+    for n in 0..1000u64 {
+        let file_name = if n == 0 {
+            "backup-${stamp}.txt"
+        } else {
+            "backup-${stamp}-${n}.txt"
+        }
+        let path = std.path.join(dir, file_name)
+        let exists = std.sys.Fs.exists(path) catch {
+            e => fail store_err("could not create backup \"${path}\": ${e}")
+        }
+        if exists {
+            continue
+        }
+        let fd = std.sys.Fs.open(path, .CreateNew) catch {
+            e => fail store_err("could not create backup \"${path}\": ${e}")
+        }
+        let bytes = std.text.into_bytes(text.clone())
+        std.sys.Fs.write_all(fd, std.bytes.Bytes.view_of(bytes)) catch {
+            e => {
+                std.sys.close_quiet(move fd)
+                fail store_err("could not write backup \"${path}\": ${e}")
+            }
+        }
+        std.sys.close_quiet(move fd)
+        return path
+    }
+    fail store_err("could not find a free backup filename in \"${dir}\" (1000 files with the same timestamp)")
+}
+
+// Read and parse one backup file.
+pub fn read_backup(path: str) -> m725.cli.Backup needs { std.sys.Fs } fails { StoreError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        e => fail store_err("could not read backup \"${path}\": ${e}")
+    }
+    let text = std.text.from_utf8(bytes) catch {
+        _ => fail store_err("could not read backup \"${path}\": stream did not contain valid UTF-8")
+    }
+    m725.cli.Backup.from_text(text) catch {
+        e => fail store_err("invalid backup \"${path}\": ${e.message()}")
+    }
+}
+
+// Remove one backup file. Never touches any other file or the mouse.
+pub fn delete_backup(path: str) -> () needs { std.sys.Fs } fails { StoreError } {
+    std.sys.Fs.remove(path) catch {
+        e => fail store_err("could not delete backup \"${path}\": ${e}")
+    }
+}
+
+// Parse `YYYYMMDD-HHMMSSZ` out of a backup filename for sorting.
+pub fn parse_stamp_key(file_name: str) -> Option<u64> {
+    let len = file_name.len()
+    if len < 16 {
+        return .None
+    }
+    for start in 0..=(len - 16) {
+        let w = file_name[start..start + 16]
+        let shape_ok = std.text.is_ascii_digit(std.text.byte(w, 0))
+            && std.text.is_ascii_digit(std.text.byte(w, 1))
+            && std.text.is_ascii_digit(std.text.byte(w, 2))
+            && std.text.is_ascii_digit(std.text.byte(w, 3))
+            && std.text.is_ascii_digit(std.text.byte(w, 4))
+            && std.text.is_ascii_digit(std.text.byte(w, 5))
+            && std.text.is_ascii_digit(std.text.byte(w, 6))
+            && std.text.is_ascii_digit(std.text.byte(w, 7))
+            && std.text.byte(w, 8) == '-'
+            && std.text.is_ascii_digit(std.text.byte(w, 9))
+            && std.text.is_ascii_digit(std.text.byte(w, 10))
+            && std.text.is_ascii_digit(std.text.byte(w, 11))
+            && std.text.is_ascii_digit(std.text.byte(w, 12))
+            && std.text.is_ascii_digit(std.text.byte(w, 13))
+            && std.text.is_ascii_digit(std.text.byte(w, 14))
+            && std.text.byte(w, 15) == 'Z'
+        if !shape_ok {
+            continue
+        }
+        let key: u64 = 0
+        for i in 0..8 {
+            key = key * 10 + (std.text.byte(w, i) - '0').to_u64()
+        }
+        for i in 9..15 {
+            key = key * 10 + (std.text.byte(w, i) - '0').to_u64()
+        }
+        return .Some(key)
+    }
+    .None
+}
+
+priv fn read_entry_summary(path: str) -> (bool, str) needs { std.sys.Fs } {
+    let backup = read_backup(path) catch {
+        e => return (false, "Not a valid backup: ${e.message}")
+    }
+    (true, summarize_backup(backup))
+}
+
+priv fn compare_backup_desc(a: BackupEntry, b: BackupEntry) -> std.Ordering {
+    let stamp = match (b.stamp_key, a.stamp_key) {
+        (.Some(x), .Some(y)) => x.cmp(y)
+        (.Some(_), .None) => std.Ordering.Greater
+        (.None, .Some(_)) => std.Ordering.Less
+        (.None, .None) => std.Ordering.Equal
+    }
+    if stamp != .Equal {
+        return stamp
+    }
+    let by_name = std.text.cmp(b.file_name, a.file_name)
+    if by_name != .Equal {
+        return by_name
+    }
+    std.text.cmp(b.path, a.path)
+}
+
+priv fn stat_len(path: str) -> u64 needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) catch {
+        _ => return 0
+    }
+    stat.len
+}
+
+// List `.txt` files in `dir`, newest filename timestamp first. Unreadable
+// files are still listed (so the user can see them) with `readable = false`.
+// A missing directory is an empty list, not an error.
+pub fn list_backups(dir: str) -> Vec<BackupEntry> needs { std.sys.Fs } fails { StoreError } {
+    let exists = std.sys.Fs.exists(dir) catch {
+        e => fail store_err("could not list backup folder \"${dir}\": ${e}")
+    }
+    if !exists {
+        let empty: Vec<BackupEntry> = []
+        return empty
+    }
+    let dir_entries = std.sys.Fs.list(dir) catch {
+        e => fail store_err("could not list backup folder \"${dir}\": ${e}")
+    }
+    let entries: Vec<BackupEntry> = []
+    for entry in dir_entries {
+        if entry.kind != .File {
+            continue
+        }
+        let file_name = entry.name.clone()
+        let ext = std.path.extension(file_name) catch { _ => "" }
+        if ext != "txt" {
+            continue
+        }
+        let path = std.path.join(dir, file_name.clone())
+        let size_bytes = stat_len(path)
+        let stamp_key = parse_stamp_key(file_name)
+        let (readable, summary) = read_entry_summary(path)
+        entries.push(BackupEntry {
+            path,
+            file_name,
+            stamp_key,
+            size_bytes,
+            readable,
+            summary
+        })
+    }
+    entries.sort_by { a, b => compare_backup_desc(a, b) }
+    entries
+}
+
+// Per-user data folder for the GUI. Windows: `%LOCALAPPDATA%\M725Control`;
+// Linux/macOS: `$XDG_DATA_HOME/m725-control` or `~/.local/share/m725-control`.
+pub fn data_dir() -> str needs { std.sys.Env } {
+    let base = match std.sys.Env.var_non_empty("LOCALAPPDATA") {
+        .Some(local) => std.path.join(local, "M725Control")
+        .None => match std.sys.Env.var_non_empty("XDG_DATA_HOME") {
+            .Some(xdg) => std.path.join(xdg, "m725-control")
+            .None => match std.sys.Env.var_non_empty("HOME") {
+                .Some(home) => std.path.join(std.path.join(std.path.join(home, ".local"), "share"), "m725-control")
+                .None => std.path.join(std.sys.temp_dir(), "m725-control")
+            }
+        }
+    }
+    base
+}
+
+// Default backup folder used by the app. `M725_GUI_DATA_DIR` overrides the
+// per-user data folder for demo runs and visual checks.
+pub fn backups_dir() -> str needs { std.sys.Env } {
+    let base = match std.sys.Env.var_non_empty("M725_GUI_DATA_DIR") {
+        .Some(dir) => dir
+        .None => data_dir()
+    }
+    std.path.join(base, "backups")
+}
+
+// Human-readable time from a filename stamp key (`YYYYMMDDHHMMSS`).
+pub fn format_stamp_key_display(key: u64) -> Option<str> {
+    if key < 10_000_000_000_000 || key > 99_999_999_999_999 {
+        return .None
+    }
+    let s = pad_u64(key, 14)
+    .Some("${s[0..4]}-${s[4..6]}-${s[6..8]} ${s[8..10]}:${s[10..12]}:${s[12..14]} UTC")
+}
+
+// Where a backup file came from, read from its filename prefix. Legacy
+// `pre-apply-` files written by older builds are listed as plain backups.
+pub fn entry_kind(file_name: str) -> str {
+    if file_name.starts_with("backup-") {
+        "Manual"
+    } else {
+        "Backup"
+    }
+}
+
+// Compact file size: `980 B`, `1.5 KB`, `2.0 MB`.
+pub fn format_size(bytes: u64) -> str {
+    if bytes < 1024 {
+        "${bytes} B"
+    } else if bytes < 1024 * 1024 {
+        "${std.text.fmt_f64_fixed(bytes.to_f64() / 1024.0, 1)} KB"
+    } else {
+        "${std.text.fmt_f64_fixed(bytes.to_f64() / (1024.0 * 1024.0), 1)} MB"
+    }
+}

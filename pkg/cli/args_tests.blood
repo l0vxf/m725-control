@@ -1,0 +1,138 @@
+namespace m725.cli
+
+// Argument parsing tests (mirrors the argument section of cli_logic.rs).
+
+priv fn parse_ok(args: Vec<str>) -> Cli {
+    match Cli.parse_validated(args) {
+        .Ok(c) => c
+        .Err(_) => {
+            assert false
+            Cli { command: .List }
+        }
+    }
+}
+
+priv fn rejects(args: Vec<str>) -> bool {
+    match Cli.parse_validated(args) {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+test "parses_dpi_set_dry_run_by_default" {
+    assert parse_ok(["dpi", "set", "--preset", "2", "--dpi", "750"]) == Cli {
+        command: .Dpi {
+            cmd: .Set { preset: 2, dpi: 750, experimental: false, apply: false },
+            link: .Auto
+        }
+    }
+    assert parse_ok(["dpi", "set", "--preset", "1", "--dpi", "6400", "--experimental", "--apply"]) == Cli {
+        command: .Dpi {
+            cmd: .Set { preset: 1, dpi: 6400, experimental: true, apply: true },
+            link: .Auto
+        }
+    }
+}
+
+test "parses_all_subcommands" {
+    assert parse_ok(["list"]).command == .List
+    assert parse_ok(["read"]).command == .Read { link: .Auto }
+    assert parse_ok(["backup", "--out", "state.bak"]).command == .Backup { out: "state.bak", link: .Auto }
+    assert parse_ok(["restore", "--input", "state.bak"]).command == .Restore { input: "state.bak", apply: false, link: .Auto }
+    assert parse_ok(["restore", "--input", "state.bak", "--apply"]).command == .Restore { input: "state.bak", apply: true, link: .Auto }
+    assert parse_ok(["dpi", "enable", "--preset", "3", "--apply"]).command == .Dpi { cmd: .Enable { preset: 3, apply: true }, link: .Auto }
+    assert parse_ok(["dpi", "disable", "--preset", "4"]).command == .Dpi { cmd: .Disable { preset: 4, apply: false }, link: .Auto }
+    assert parse_ok(["dpi", "active", "--preset", "5", "--apply"]).command == .Dpi { cmd: .Active { preset: 5, apply: true }, link: .Auto }
+    for rate in [125u32, 250, 500, 1000] {
+        assert parse_ok(["polling", "set", "--rate", "${rate}"]).command == .Polling { cmd: .Set { rate, apply: false }, link: .Auto }
+    }
+    assert parse_ok(["polling", "set", "--rate", "125", "--apply"]).command == .Polling { cmd: .Set { rate: 125, apply: true }, link: .Auto }
+    assert parse_ok(["debounce", "set", "--ms", "8"]).command == .Debounce { cmd: .Set { ms: 8, apply: false }, link: .Auto }
+    assert parse_ok(["debounce", "set", "--ms", "12", "--apply"]).command == .Debounce { cmd: .Set { ms: 12, apply: true }, link: .Auto }
+    assert parse_ok(["sleep", "set", "--field", "bt-l1", "--minutes", "10"]).command == .Sleep {
+        cmd: .Set { field: "bt-l1", minutes: 10, experimental: false, apply: false }, link: .Auto
+    }
+    assert parse_ok(["sleep", "set", "--field", "2g4-l1", "--minutes", "15", "--experimental", "--apply"]).command == .Sleep {
+        cmd: .Set { field: "2g4-l1", minutes: 15, experimental: true, apply: true }, link: .Auto
+    }
+    assert parse_ok(["rgb", "set", "--preset", "2", "--color", "ff8000", "--experimental", "--apply"]).command == .Rgb {
+        cmd: .Set { preset: 2, color: "ff8000", experimental: true, apply: true }, link: .Auto
+    }
+    assert parse_ok(["keymap", "set", "--record", "3", "--code", "dpi-cycle", "--apply"]).command == .Keymap {
+        cmd: .Set { record: 3, code: "dpi-cycle", macros: .None, experimental: false, apply: true }, link: .Auto
+    }
+}
+
+test "config_commands_accept_link_override" {
+    assert parse_ok(["read", "--link", "receiver"]).command == .Read { link: .Receiver }
+    assert parse_ok(["backup", "--out", "x", "--link", "auto"]).command == .Backup { out: "x", link: .Auto }
+    assert parse_ok(["restore", "--input", "x", "--link", "receiver"]).command == .Restore { input: "x", apply: false, link: .Receiver }
+    let expected_dpi = Command.Dpi { cmd: .Set { preset: 2, dpi: 750, experimental: false, apply: false }, link: .Receiver }
+    assert parse_ok(["dpi", "set", "--preset", "2", "--dpi", "750", "--link", "receiver"]).command == expected_dpi
+    assert parse_ok(["dpi", "--link", "receiver", "set", "--preset", "2", "--dpi", "750"]).command == expected_dpi
+    assert parse_ok(["polling", "set", "--rate", "500", "--link", "receiver"]).command == .Polling { cmd: .Set { rate: 500, apply: false }, link: .Receiver }
+    assert parse_ok(["debounce", "set", "--ms", "8", "--link", "wired"]).command == .Debounce { cmd: .Set { ms: 8, apply: false }, link: .Wired }
+    assert parse_ok(["sleep", "set", "--field", "bt-l1", "--minutes", "10", "--link", "receiver"]).command == .Sleep {
+        cmd: .Set { field: "bt-l1", minutes: 10, experimental: false, apply: false }, link: .Receiver
+    }
+    assert parse_ok(["rgb", "set", "--preset", "2", "--color", "ff8000", "--experimental", "--link", "receiver"]).command == .Rgb {
+        cmd: .Set { preset: 2, color: "ff8000", experimental: true, apply: false }, link: .Receiver
+    }
+    assert parse_ok(["keymap", "set", "--record", "3", "--code", "left-click", "--link", "wired"]).command == .Keymap {
+        cmd: .Set { record: 3, code: "left-click", macros: .None, experimental: false, apply: false }, link: .Wired
+    }
+    assert rejects(["read", "--link", "other"])
+    assert rejects(["dpi", "set", "--preset", "2", "--dpi", "750", "--link", "other"])
+}
+
+test "rejects_out_of_range_arguments" {
+    let cases: Vec<Vec<str>> = [
+        ["dpi", "set", "--preset", "0", "--dpi", "800"],
+        ["dpi", "set", "--preset", "6", "--dpi", "800"],
+        ["dpi", "set", "--preset", "1"],
+        ["dpi", "active", "--preset", "9"],
+        ["keymap", "set", "--record", "42", "--code", "left-click"],
+        ["rgb", "set", "--preset", "0", "--color", "FF0000"],
+        ["restore"],
+        ["polling", "set"],
+        ["polling", "set", "--rate", "abc"],
+        ["debounce"],
+        ["debounce", "set"],
+        ["debounce", "set", "--ms", "abc"],
+        ["sleep"],
+        ["sleep", "set", "--minutes", "5"],
+        ["sleep", "set", "--field", "bt-l1"],
+        ["sleep", "set", "--field", "bt-l1", "--minutes", "abc"],
+    ]
+    for args in cases {
+        assert rejects(args)
+    }
+}
+
+test "battery_defaults_and_overrides" {
+    assert parse_ok(["battery"]).command == .Battery { link: .Auto, wake_timeout: 30 }
+    assert parse_ok(["battery", "--link", "receiver", "--wake-timeout", "5"]).command == .Battery { link: .Receiver, wake_timeout: 5 }
+    assert parse_ok(["battery", "--link", "wired"]).command == .Battery { link: .Wired, wake_timeout: 30 }
+    assert rejects(["battery", "--link", "other"])
+}
+
+test "battery_link_maps_to_device_open_preference" {
+    let auto: BatteryLink = .Auto
+    let wired: BatteryLink = .Wired
+    let receiver: BatteryLink = .Receiver
+    assert auto.to_preference() == m725.device.LinkPreference.Auto
+    assert wired.to_preference() == m725.device.LinkPreference.Wired
+    assert receiver.to_preference() == m725.device.LinkPreference.Receiver
+}
+
+test "parses_macro_upload_and_macro_keymap_commands" {
+    assert parse_ok(["macro", "upload", "--file", "macros.json"]).command == .Macro {
+        cmd: .Upload { file: "macros.json", experimental: false, apply: false }, link: .Auto
+    }
+    assert parse_ok(["macro", "upload", "--file", "m.mac", "--experimental", "--apply"]).command == .Macro {
+        cmd: .Upload { file: "m.mac", experimental: true, apply: true }, link: .Auto
+    }
+    assert parse_ok(["keymap", "set", "--record", "5", "--code", "macro:0:stop", "--macros", "lib.json"]).command == .Keymap {
+        cmd: .Set { record: 5, code: "macro:0:stop", macros: .Some("lib.json"), experimental: false, apply: false }, link: .Auto
+    }
+}

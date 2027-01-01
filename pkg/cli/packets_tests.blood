@@ -1,0 +1,65 @@
+namespace m725.cli
+
+// Receiver packet-plan tests.
+
+test "receiver_settings_write_packets_include_handshakes_and_four_chunks" {
+    let rx_prefix = "00010402000100ff000000030200010007079001ff000001000e0e20030000ff01001f1f400600ff0001002f2f800c00ffff010050500019ff00ff000003030000000000000003030000000000030a030a0000000000"
+    let block = m725.protocol.SettingsBlock.from_bytes(fx_block86(rx_prefix))
+    let packets = settings_write_packets_for(block, .Receiver)
+    let chunks = m725.protocol.write_settings_chunks_for(block.write_bytes(), .Receiver)
+    assert packets.len() == 9
+    assert chunks.len() == 4
+    assert packets[0] == m725.protocol.handshake()
+    assert packets[1] == m725.protocol.begin()
+    assert packets[2] == m725.protocol.handshake()
+    assert packets[3] == chunks[0]
+    assert packets[4] == chunks[1]
+    assert packets[5] == chunks[2]
+    assert packets[6] == chunks[3]
+    assert packets[7] == m725.protocol.handshake()
+    assert packets[8] == m725.protocol.end()
+    assert packets[6][0] == 0x04 && packets[6][1] == 0x76 && packets[6][2] == 0x00 && packets[6][3] == 0x06
+    assert packets[6][4] == 0x0e && packets[6][5] == 0x48 && packets[6][6] == 0x00 && packets[6][7] == 0x00
+    let req = m725.protocol.parse_request(packets[6])?
+    assert req.opcode == m725.protocol.OP_WRITE_SETTINGS
+    assert req.len == 14
+    assert req.offset == 72
+    let wire = block.write_bytes()
+    for i in 0..14 {
+        assert req.payload[i] == wire[72 + i]
+    }
+    for i in 22..56 {
+        assert packets[6][8 + i] == 0
+    }
+    let stored = packets[6][1].to_u16() | (packets[6][2].to_u16() << 8)
+    assert m725.protocol.checksum(packets[6]) == stored
+    let wired = settings_write_packets(block)
+    assert wired.len() == 4
+    assert settings_write_packets_for(block, .Wired) == wired
+}
+
+test "receiver_keymap_write_packets_include_two_descriptor_preludes_and_captured_handshakes" {
+    let km = fx_keymap_read()
+    km.set_code(3, 0x100100)?
+    let packets = keymap_write_packets_for(km, .Receiver)
+    let chunks = m725.protocol.write_keymap_chunks_for(km.bytes, .Receiver)
+    let desc = m725.protocol.read_descriptor_for(.Receiver)
+    assert packets.len() == 17
+    let expected: Vec<[u8; 64]> = [
+        m725.protocol.handshake(), desc[0], desc[1],
+        m725.protocol.handshake(), desc[0], desc[1],
+        m725.protocol.handshake(), m725.protocol.begin(), m725.protocol.handshake(),
+        chunks[0], chunks[1], chunks[2], chunks[3], chunks[4], chunks[5],
+        m725.protocol.handshake(), m725.protocol.end()
+    ]
+    assert packets == expected
+    assert packets[9][0] == 0x04 && packets[9][1] == 0x38 && packets[9][2] == 0x02 && packets[9][3] == 0x09
+    assert packets[9][4] == 0x18 && packets[9][5] == 0x00 && packets[9][6] == 0x00 && packets[9][7] == 0x00
+    let payload_hex = fx_hex("100100100400100200100100100800130300a03000a03100")
+    for i in 0..payload_hex.len() {
+        assert packets[9][8 + i] == payload_hex[i]
+    }
+    let wired = keymap_write_packets(km)
+    assert wired.len() == 7
+    assert keymap_write_packets_for(km, .Wired) == wired
+}

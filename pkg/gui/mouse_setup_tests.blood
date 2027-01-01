@@ -1,0 +1,18 @@
+namespace m725.gui
+
+// Tests for the Quick mouse setup helper (Windows Mouse Properties dialog).
+
+test "quick_mouse_setup_launches_the_original_windows_mouse_properties_command" {
+    // Mirrors the original app's ShellExecuteW call for `windowdeviceset_1`:
+    // rundll32.exe shell32.dll,Control_RunDLL main.cpl @0
+    assert MOUSE_PROPERTIES_PROGRAM == "rundll32.exe"
+    assert MOUSE_PROPERTIES_ARGS[0] == "shell32.dll,Control_RunDLL"
+    assert MOUSE_PROPERTIES_ARGS[1] == "main.cpl"
+    assert MOUSE_PROPERTIES_ARGS[2] == "@0"
+    assert MOUSE_PROPERTIES_ARGS.len() == 3u64
+    assert mouse_properties_command() == "rundll32.exe shell32.dll,Control_RunDLL main.cpl @0"
+    // The keyboard page (@1) is not part of the mouse tool.
+    for arg in MOUSE_PROPERTIES_ARGS {
+        assert arg != "@1"
+    }
+}

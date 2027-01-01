@@ -1,0 +1,68 @@
+namespace m725.protocol
+
+// op1A battery/status reply decoding.
+
+@derive(Copy, Eq, Show)
+pub enum PowerState { NotCharging, Charging, FullyCharged }
+
+pub fn PowerState.from_code(code: u8) -> Option<PowerState> {
+    match code {
+        0 => .Some(.NotCharging)
+        1 => .Some(.Charging)
+        2 => .Some(.FullyCharged)
+        _ => .None
+    }
+}
+
+pub fn PowerState.code(v: PowerState) -> u8 {
+    match v {
+        .NotCharging => 0
+        .Charging => 1
+        .FullyCharged => 2
+    }
+}
+
+pub fn PowerState.label(v: PowerState) -> str {
+    match v {
+        .NotCharging => "not charging"
+        .Charging => "charging"
+        .FullyCharged => "fully charged"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct BatteryReading {
+    pub percent: u8
+    pub power: PowerState
+}
+
+@derive(Copy, Eq, Show)
+pub enum BatteryDecodeError {
+    TooShort { actual: u64 }
+    PercentOutOfRange { value: u8 }
+    UnknownPowerState { code: u8 }
+}
+
+pub fn BatteryReading.decode(data: [u8]) -> BatteryReading fails { BatteryDecodeError } {
+    if data.len() < 2 {
+        fail .TooShort { actual: data.len() }
+    }
+    let percent = data[0]
+    if percent > 100 {
+        fail .PercentOutOfRange { value: percent }
+    }
+    let power = PowerState.from_code(data[1]) ?? fail .UnknownPowerState { code: data[1] }
+    BatteryReading { percent, power }
+}
+
+pub fn BatteryReading.label(v: BatteryReading) -> str {
+    "${v.percent}% (${v.power.label()})"
+}
+
+pub fn BatteryDecodeError.message(v: BatteryDecodeError) -> str {
+    match v {
+        .TooShort { actual } => "battery reply too short: expected 2 data bytes, got ${actual}"
+        .PercentOutOfRange { value } => "battery percentage ${value} out of range (expected 0..=100)"
+        .UnknownPowerState { code } => "unknown battery power state 0x${hex2(code)} (expected 0, 1 or 2; capture the original app for this state)"
+    }
+}

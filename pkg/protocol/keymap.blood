@@ -1,0 +1,554 @@
+namespace m725.protocol
+
+// 126-byte key-map block (op07 read / op09 write): 42 x 3-byte records.
+
+@derive(Copy, Eq, Show)
+pub enum KeyMapError {
+    InvalidRecordIndex(u64)
+    CodeOutOfRange(u32)
+}
+
+pub fn decode_key_code(bytes: [u8; 3]) -> u32 {
+    (bytes[0].to_u32() << 16) | (bytes[1].to_u32() << 8) | bytes[2].to_u32()
+}
+
+pub fn encode_key_code(code: u32) -> [u8; 3] fails { KeyMapError } {
+    if code > 0x00FF_FFFF {
+        fail .CodeOutOfRange(code)
+    }
+    [(code >> 16).to_u8(), (code >> 8).to_u8(), code.to_u8()]
+}
+
+@derive(Copy, Eq)
+pub struct KeyMapBlock {
+    pub bytes: [u8; 126]
+}
+
+pub fn KeyMapBlock.from_bytes(bytes: [u8; 126]) -> KeyMapBlock {
+    KeyMapBlock { bytes }
+}
+
+pub fn KeyMapBlock.code(b: KeyMapBlock, index: u64) -> u32 fails { KeyMapError } {
+    if index >= KEYMAP_RECORDS {
+        fail .InvalidRecordIndex(index)
+    }
+    let o = index * 3
+    decode_key_code([b.bytes[o], b.bytes[o + 1], b.bytes[o + 2]])
+}
+
+pub fn KeyMapBlock.set_code(mut b: KeyMapBlock, index: u64, code: u32) -> () fails { KeyMapError } {
+    if index >= KEYMAP_RECORDS {
+        fail .InvalidRecordIndex(index)
+    }
+    let encoded = encode_key_code(code)?
+    let o = index * 3
+    b.bytes[o] = encoded[0]
+    b.bytes[o + 1] = encoded[1]
+    b.bytes[o + 2] = encoded[2]
+}
+
+pub fn KeyMapBlock.codes(b: KeyMapBlock) -> [u32; 42] {
+    let out = [0u32; 42]
+    for i in 0..42 {
+        let o = i * 3
+        out[i] = decode_key_code([b.bytes[o], b.bytes[o + 1], b.bytes[o + 2]])
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum Support { Confirmed, LiveTested, Experimental }
+
+@derive(Copy, Eq, Show)
+pub enum FixedAction {
+    LeftClick, MiddleClick, RightClick, Back, Forward,
+    DpiPlus, DpiMinus, DpiCycle,
+    OpenPlayer, PlayPause, Stop, PreTrack, NextTrack, VolumeMinus, VolumePlus, Mute,
+    WwwHome, WwwRefresh, WwwStop, WwwBack, WwwForward, WwwFavorites, WwwSearch,
+    MyComputer, Calculator, Email, Sleep, WakeUp, Power,
+    Open, New, Undo, Save, Copy, Cut, Paste, Find, SelectAll, ZoomOut, ZoomIn
+}
+
+pub const FIXED_ACTIONS: [FixedAction; 40] = [
+    .LeftClick, .MiddleClick, .RightClick, .Back, .Forward,
+    .DpiPlus, .DpiMinus, .DpiCycle,
+    .OpenPlayer, .PlayPause, .Stop, .PreTrack, .NextTrack, .VolumeMinus, .VolumePlus, .Mute,
+    .WwwHome, .WwwRefresh, .WwwStop, .WwwBack, .WwwForward, .WwwFavorites, .WwwSearch,
+    .MyComputer, .Calculator, .Email, .Sleep, .WakeUp, .Power,
+    .Open, .New, .Undo, .Save, .Copy, .Cut, .Paste, .Find, .SelectAll, .ZoomOut, .ZoomIn
+]
+
+pub fn FixedAction.code(v: FixedAction) -> u32 {
+    match v {
+        .LeftClick => 0x100100
+        .MiddleClick => 0x100400
+        .RightClick => 0x100200
+        .Back => 0x100800
+        .Forward => 0x101000
+        .DpiPlus => 0x130100
+        .DpiMinus => 0x130200
+        .DpiCycle => 0x130300
+        .OpenPlayer => 0x308301
+        .PlayPause => 0x30CD00
+        .Stop => 0x30B700
+        .PreTrack => 0x30B600
+        .NextTrack => 0x30B500
+        .VolumeMinus => 0x30EA00
+        .VolumePlus => 0x30E900
+        .Mute => 0x30E200
+        .WwwHome => 0x302302
+        .WwwRefresh => 0x302702
+        .WwwStop => 0x302602
+        .WwwBack => 0x302402
+        .WwwForward => 0x302502
+        .WwwFavorites => 0x302A02
+        .WwwSearch => 0x302102
+        .MyComputer => 0x309401
+        .Calculator => 0x309201
+        .Email => 0x308A01
+        .Sleep => 0x400100
+        .WakeUp => 0x400200
+        .Power => 0x400400
+        .Open => 0x201012
+        .New => 0x201011
+        .Undo => 0x20101D
+        .Save => 0x201016
+        .Copy => 0x201006
+        .Cut => 0x20101B
+        .Paste => 0x201019
+        .Find => 0x201009
+        .SelectAll => 0x201004
+        .ZoomOut => 0x20102D
+        .ZoomIn => 0x20102E
+    }
+}
+
+pub fn FixedAction.name(v: FixedAction) -> str {
+    match v {
+        .LeftClick => "left-click"
+        .MiddleClick => "middle-click"
+        .RightClick => "right-click"
+        .Back => "back"
+        .Forward => "forward"
+        .DpiPlus => "dpi-plus"
+        .DpiMinus => "dpi-minus"
+        .DpiCycle => "dpi-cycle"
+        .OpenPlayer => "open-player"
+        .PlayPause => "play-pause"
+        .Stop => "stop"
+        .PreTrack => "pre-track"
+        .NextTrack => "next-track"
+        .VolumeMinus => "volume-minus"
+        .VolumePlus => "volume-plus"
+        .Mute => "mute"
+        .WwwHome => "www-home"
+        .WwwRefresh => "www-refresh"
+        .WwwStop => "www-stop"
+        .WwwBack => "www-back"
+        .WwwForward => "www-forward"
+        .WwwFavorites => "www-favorites"
+        .WwwSearch => "www-search"
+        .MyComputer => "my-computer"
+        .Calculator => "calculator"
+        .Email => "email"
+        .Sleep => "sleep"
+        .WakeUp => "wake-up"
+        .Power => "power"
+        .Open => "open"
+        .New => "new"
+        .Undo => "undo"
+        .Save => "save"
+        .Copy => "copy"
+        .Cut => "cut"
+        .Paste => "paste"
+        .Find => "find"
+        .SelectAll => "select-all"
+        .ZoomOut => "zoom-out"
+        .ZoomIn => "zoom-in"
+    }
+}
+
+pub fn FixedAction.display(v: FixedAction) -> str {
+    match v {
+        .LeftClick => "Left click"
+        .MiddleClick => "Middle click"
+        .RightClick => "Right click"
+        .Back => "Back"
+        .Forward => "Forward"
+        .DpiPlus => "DPI +"
+        .DpiMinus => "DPI -"
+        .DpiCycle => "DPI Cycle"
+        .OpenPlayer => "Open Player"
+        .PlayPause => "Play/Pause"
+        .Stop => "Stop"
+        .PreTrack => "Pre Track"
+        .NextTrack => "Next Track"
+        .VolumeMinus => "Volume -"
+        .VolumePlus => "Volume +"
+        .Mute => "Mute"
+        .WwwHome => "WWW Home"
+        .WwwRefresh => "WWW Refresh"
+        .WwwStop => "WWW Stop"
+        .WwwBack => "WWW Back"
+        .WwwForward => "WWW Forward"
+        .WwwFavorites => "WWW Favorites"
+        .WwwSearch => "WWW Search"
+        .MyComputer => "My Computer"
+        .Calculator => "Calculator"
+        .Email => "Email"
+        .Sleep => "Sleep"
+        .WakeUp => "Wake Up"
+        .Power => "Power"
+        .Open => "Open"
+        .New => "New"
+        .Undo => "Undo"
+        .Save => "Save"
+        .Copy => "Copy"
+        .Cut => "Cut"
+        .Paste => "Paste"
+        .Find => "Find"
+        .SelectAll => "Select All"
+        .ZoomOut => "Zoom Out"
+        .ZoomIn => "Zoom In"
+    }
+}
+
+pub fn FixedAction.support(v: FixedAction) -> Support {
+    match v {
+        .MiddleClick | .RightClick | .Back => .LiveTested
+        .LeftClick | .Forward | .DpiCycle | .PlayPause | .VolumePlus
+        | .Sleep | .WakeUp | .Power | .Undo | .Copy => .Confirmed
+        _ => .Experimental
+    }
+}
+
+pub fn FixedAction.from_code(code: u32) -> Option<FixedAction> {
+    for action in FIXED_ACTIONS {
+        if action.code() == code {
+            return .Some(action)
+        }
+    }
+    .None
+}
+
+@derive(Eq)
+pub struct KeyboardKey {
+    pub usage: u8
+    pub name: str
+    pub label: str
+}
+
+pub const KEYBOARD_KEYS: [KeyboardKey; 106] = [
+    KeyboardKey { usage: 0x04, name: "a", label: "A" },
+    KeyboardKey { usage: 0x05, name: "b", label: "B" },
+    KeyboardKey { usage: 0x06, name: "c", label: "C" },
+    KeyboardKey { usage: 0x07, name: "d", label: "D" },
+    KeyboardKey { usage: 0x08, name: "e", label: "E" },
+    KeyboardKey { usage: 0x09, name: "f", label: "F" },
+    KeyboardKey { usage: 0x0A, name: "g", label: "G" },
+    KeyboardKey { usage: 0x0B, name: "h", label: "H" },
+    KeyboardKey { usage: 0x0C, name: "i", label: "I" },
+    KeyboardKey { usage: 0x0D, name: "j", label: "J" },
+    KeyboardKey { usage: 0x0E, name: "k", label: "K" },
+    KeyboardKey { usage: 0x0F, name: "l", label: "L" },
+    KeyboardKey { usage: 0x10, name: "m", label: "M" },
+    KeyboardKey { usage: 0x11, name: "n", label: "N" },
+    KeyboardKey { usage: 0x12, name: "o", label: "O" },
+    KeyboardKey { usage: 0x13, name: "p", label: "P" },
+    KeyboardKey { usage: 0x14, name: "q", label: "Q" },
+    KeyboardKey { usage: 0x15, name: "r", label: "R" },
+    KeyboardKey { usage: 0x16, name: "s", label: "S" },
+    KeyboardKey { usage: 0x17, name: "t", label: "T" },
+    KeyboardKey { usage: 0x18, name: "u", label: "U" },
+    KeyboardKey { usage: 0x19, name: "v", label: "V" },
+    KeyboardKey { usage: 0x1A, name: "w", label: "W" },
+    KeyboardKey { usage: 0x1B, name: "x", label: "X" },
+    KeyboardKey { usage: 0x1C, name: "y", label: "Y" },
+    KeyboardKey { usage: 0x1D, name: "z", label: "Z" },
+    KeyboardKey { usage: 0x27, name: "0", label: "0" },
+    KeyboardKey { usage: 0x1E, name: "1", label: "1" },
+    KeyboardKey { usage: 0x1F, name: "2", label: "2" },
+    KeyboardKey { usage: 0x20, name: "3", label: "3" },
+    KeyboardKey { usage: 0x21, name: "4", label: "4" },
+    KeyboardKey { usage: 0x22, name: "5", label: "5" },
+    KeyboardKey { usage: 0x23, name: "6", label: "6" },
+    KeyboardKey { usage: 0x24, name: "7", label: "7" },
+    KeyboardKey { usage: 0x25, name: "8", label: "8" },
+    KeyboardKey { usage: 0x26, name: "9", label: "9" },
+    KeyboardKey { usage: 0x28, name: "enter", label: "Enter" },
+    KeyboardKey { usage: 0x29, name: "escape", label: "Escape" },
+    KeyboardKey { usage: 0x2A, name: "backspace", label: "Backspace" },
+    KeyboardKey { usage: 0x2B, name: "tab", label: "Tab" },
+    KeyboardKey { usage: 0x2C, name: "space", label: "Space" },
+    KeyboardKey { usage: 0x2D, name: "minus", label: "Minus" },
+    KeyboardKey { usage: 0x2E, name: "equal", label: "Equal" },
+    KeyboardKey { usage: 0x2F, name: "left-bracket", label: "Left Bracket" },
+    KeyboardKey { usage: 0x30, name: "right-bracket", label: "Right Bracket" },
+    KeyboardKey { usage: 0x31, name: "backslash", label: "Backslash" },
+    KeyboardKey { usage: 0x32, name: "non-us-hash", label: "Non-US Hash" },
+    KeyboardKey { usage: 0x33, name: "semicolon", label: "Semicolon" },
+    KeyboardKey { usage: 0x34, name: "quote", label: "Quote" },
+    KeyboardKey { usage: 0x35, name: "grave", label: "Grave" },
+    KeyboardKey { usage: 0x36, name: "comma", label: "Comma" },
+    KeyboardKey { usage: 0x37, name: "period", label: "Period" },
+    KeyboardKey { usage: 0x38, name: "slash", label: "Slash" },
+    KeyboardKey { usage: 0x39, name: "caps-lock", label: "Caps Lock" },
+    KeyboardKey { usage: 0x3A, name: "f1", label: "F1" },
+    KeyboardKey { usage: 0x3B, name: "f2", label: "F2" },
+    KeyboardKey { usage: 0x3C, name: "f3", label: "F3" },
+    KeyboardKey { usage: 0x3D, name: "f4", label: "F4" },
+    KeyboardKey { usage: 0x3E, name: "f5", label: "F5" },
+    KeyboardKey { usage: 0x3F, name: "f6", label: "F6" },
+    KeyboardKey { usage: 0x40, name: "f7", label: "F7" },
+    KeyboardKey { usage: 0x41, name: "f8", label: "F8" },
+    KeyboardKey { usage: 0x42, name: "f9", label: "F9" },
+    KeyboardKey { usage: 0x43, name: "f10", label: "F10" },
+    KeyboardKey { usage: 0x44, name: "f11", label: "F11" },
+    KeyboardKey { usage: 0x45, name: "f12", label: "F12" },
+    KeyboardKey { usage: 0x46, name: "print-screen", label: "Print Screen" },
+    KeyboardKey { usage: 0x47, name: "scroll-lock", label: "Scroll Lock" },
+    KeyboardKey { usage: 0x48, name: "pause", label: "Pause" },
+    KeyboardKey { usage: 0x49, name: "insert", label: "Insert" },
+    KeyboardKey { usage: 0x4A, name: "home", label: "Home" },
+    KeyboardKey { usage: 0x4B, name: "page-up", label: "Page Up" },
+    KeyboardKey { usage: 0x4C, name: "delete", label: "Delete" },
+    KeyboardKey { usage: 0x4D, name: "end", label: "End" },
+    KeyboardKey { usage: 0x4E, name: "page-down", label: "Page Down" },
+    KeyboardKey { usage: 0x4F, name: "right", label: "Right Arrow" },
+    KeyboardKey { usage: 0x50, name: "left", label: "Left Arrow" },
+    KeyboardKey { usage: 0x51, name: "down", label: "Down Arrow" },
+    KeyboardKey { usage: 0x52, name: "up", label: "Up Arrow" },
+    KeyboardKey { usage: 0x53, name: "num-lock", label: "Num Lock" },
+    KeyboardKey { usage: 0x54, name: "num-slash", label: "Num /" },
+    KeyboardKey { usage: 0x55, name: "num-asterisk", label: "Num *" },
+    KeyboardKey { usage: 0x56, name: "num-minus", label: "Num -" },
+    KeyboardKey { usage: 0x57, name: "num-plus", label: "Num +" },
+    KeyboardKey { usage: 0x58, name: "num-enter", label: "Num Enter" },
+    KeyboardKey { usage: 0x59, name: "num-1", label: "Num 1" },
+    KeyboardKey { usage: 0x5A, name: "num-2", label: "Num 2" },
+    KeyboardKey { usage: 0x5B, name: "num-3", label: "Num 3" },
+    KeyboardKey { usage: 0x5C, name: "num-4", label: "Num 4" },
+    KeyboardKey { usage: 0x5D, name: "num-5", label: "Num 5" },
+    KeyboardKey { usage: 0x5E, name: "num-6", label: "Num 6" },
+    KeyboardKey { usage: 0x5F, name: "num-7", label: "Num 7" },
+    KeyboardKey { usage: 0x60, name: "num-8", label: "Num 8" },
+    KeyboardKey { usage: 0x61, name: "num-9", label: "Num 9" },
+    KeyboardKey { usage: 0x62, name: "num-0", label: "Num 0" },
+    KeyboardKey { usage: 0x63, name: "num-decimal", label: "Decimal" },
+    KeyboardKey { usage: 0x64, name: "non-us-backslash", label: "Non-US Backslash" },
+    KeyboardKey { usage: 0x65, name: "application", label: "App" },
+    KeyboardKey { usage: 0x85, name: "keypad-comma", label: "Keypad Comma" },
+    KeyboardKey { usage: 0x87, name: "international-1", label: "International 1" },
+    KeyboardKey { usage: 0x88, name: "international-2", label: "International 2" },
+    KeyboardKey { usage: 0x89, name: "international-3", label: "International 3" },
+    KeyboardKey { usage: 0x8A, name: "international-4", label: "International 4" },
+    KeyboardKey { usage: 0x8B, name: "international-5", label: "International 5" },
+    KeyboardKey { usage: 0x90, name: "lang-1", label: "LANG 1" },
+    KeyboardKey { usage: 0x91, name: "lang-2", label: "LANG 2" }
+]
+
+pub fn keyboard_key_by_name(name: str) -> Option<KeyboardKey> {
+    for key in KEYBOARD_KEYS {
+        if key.name == name {
+            return .Some(key.clone())
+        }
+    }
+    .None
+}
+
+pub fn keyboard_key_by_usage(usage: u8) -> Option<KeyboardKey> {
+    for key in KEYBOARD_KEYS {
+        if key.usage == usage {
+            return .Some(key.clone())
+        }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+pub struct KeyboardModifiers { pub bits: u8 }
+
+pub const MOD_CTRL: KeyboardModifiers = KeyboardModifiers { bits: 0x01 }
+pub const MOD_SHIFT: KeyboardModifiers = KeyboardModifiers { bits: 0x02 }
+pub const MOD_ALT: KeyboardModifiers = KeyboardModifiers { bits: 0x04 }
+pub const MOD_WIN: KeyboardModifiers = KeyboardModifiers { bits: 0x08 }
+
+pub fn KeyboardModifiers.bits(m: KeyboardModifiers) -> u8 {
+    m.bits
+}
+
+pub fn KeyboardModifiers.from_bits(bits: u8) -> Option<KeyboardModifiers> {
+    if bits <= 0x0F {
+        .Some(KeyboardModifiers { bits })
+    } else {
+        .None
+    }
+}
+
+pub fn KeyboardModifiers.contains(m: KeyboardModifiers, other: KeyboardModifiers) -> bool {
+    (m.bits & other.bits) == other.bits
+}
+
+pub fn KeyboardModifiers.union(m: KeyboardModifiers, other: KeyboardModifiers) -> KeyboardModifiers {
+    KeyboardModifiers { bits: m.bits | other.bits }
+}
+
+@derive(Eq)
+pub enum KeyAction {
+    Fixed(FixedAction)
+    Fire { interval_ms: u8, count: u8 }
+    Keyboard { modifiers: KeyboardModifiers, key: KeyboardKey }
+}
+
+@derive(Eq)
+pub enum KeyActionError {
+    FireZeroInterval
+    FireZeroCount
+    KeyboardModifierBits(u8)
+    KeyboardUsage(u8)
+}
+
+pub fn encode_key_action(action: KeyAction) -> u32 fails { KeyActionError } {
+    match action {
+        .Fixed(fixed) => fixed.code()
+        .Fire { interval_ms, count } => {
+            if interval_ms == 0 {
+                fail .FireZeroInterval
+            }
+            if count == 0 {
+                fail .FireZeroCount
+            }
+            0x140000 | (interval_ms.to_u32() << 8) | count.to_u32()
+        }
+        .Keyboard { modifiers, key } => {
+            let bits = modifiers.bits()
+            if bits > 0x0F {
+                fail .KeyboardModifierBits(bits)
+            }
+            if keyboard_key_by_usage(key.usage).is_none() {
+                fail .KeyboardUsage(key.usage)
+            }
+            0x200000 | (bits.to_u32() << 8) | key.usage.to_u32()
+        }
+    }
+}
+
+pub fn decode_key_action(code: u32) -> Option<KeyAction> {
+    if code > 0x00FF_FFFF {
+        return .None
+    }
+    if FixedAction.from_code(code) is .Some(fixed) {
+        return .Some(.Fixed(fixed))
+    }
+    let b0 = (code >> 16).to_u8()
+    let b1 = (code >> 8).to_u8()
+    let b2 = code.to_u8()
+    match b0 {
+        0x14 => {
+            if b1 != 0 && b2 != 0 {
+                .Some(.Fire { interval_ms: b1, count: b2 })
+            } else {
+                .None
+            }
+        }
+        0x20 => {
+            let modifiers = KeyboardModifiers.from_bits(b1) ?? return .None
+            let key = keyboard_key_by_usage(b2) ?? return .None
+            .Some(.Keyboard { modifiers, key })
+        }
+        _ => .None
+    }
+}
+
+pub fn action_support(action: KeyAction) -> Support {
+    match action {
+        .Fixed(fixed) => fixed.support()
+        .Fire { interval_ms, count } => {
+            if (interval_ms == 50 && count == 2) || (interval_ms == 10 && count == 3) {
+                .Confirmed
+            } else {
+                .Experimental
+            }
+        }
+        .Keyboard { modifiers, key } => {
+            let bits = modifiers.bits()
+            if (bits == 0 && key.usage == 0x04)
+                || (bits == 1 && key.usage == 0x05)
+                || (bits == 2 && key.usage == 0x05)
+                || (bits == 4 && key.usage == 0x05) {
+                .Confirmed
+            } else {
+                .Experimental
+            }
+        }
+    }
+}
+
+pub fn action_display(action: KeyAction) -> str {
+    match action {
+        .Fixed(fixed) => fixed.display()
+        .Fire { interval_ms, count } => "Fire ${interval_ms} ms / ${count} keys"
+        .Keyboard { modifiers, key } => {
+            let parts: Vec<str> = []
+            if modifiers.contains(MOD_CTRL) {
+                parts.push("Ctrl")
+            }
+            if modifiers.contains(MOD_SHIFT) {
+                parts.push("Shift")
+            }
+            if modifiers.contains(MOD_ALT) {
+                parts.push("Alt")
+            }
+            if modifiers.contains(MOD_WIN) {
+                parts.push("Win")
+            }
+            if parts.len() == 0 {
+                "Keyboard ${key.label}"
+            } else {
+                let out = "Keyboard "
+                let first = true
+                for p in parts {
+                    if !first {
+                        out.push(" + ")
+                    }
+                    out.push(p)
+                    first = false
+                }
+                out.push(" + ")
+                out.push(key.label)
+                out
+            }
+        }
+    }
+}
+
+@derive(Eq)
+pub struct KeyCodeInfo {
+    pub code: u32
+    pub name: str
+    pub support: Support
+}
+
+pub fn known_key_codes() -> Vec<KeyCodeInfo> {
+    let out: Vec<KeyCodeInfo> = []
+    for a in FIXED_ACTIONS {
+        out.push(KeyCodeInfo { code: a.code(), name: a.name(), support: a.support() })
+    }
+    out
+}
+
+pub fn key_code_info(code: u32) -> Option<KeyCodeInfo> {
+    if FixedAction.from_code(code) is .Some(a) {
+        return .Some(KeyCodeInfo { code, name: a.name(), support: a.support() })
+    }
+    .None
+}
+
+pub fn key_code_by_name(name: str) -> Option<KeyCodeInfo> {
+    for a in FIXED_ACTIONS {
+        if a.name() == name {
+            return .Some(KeyCodeInfo { code: a.code(), name: a.name(), support: a.support() })
+        }
+    }
+    .None
+}

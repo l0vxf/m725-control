@@ -1,0 +1,242 @@
+namespace m725.cli
+
+// Human-readable report, packet, diff, settings, keymap, device and battery
+// formatting (mirrors the formatting section of the Rust CLI lib).
+
+/// One 64-byte report as four rows of sixteen uppercase hex bytes.
+pub fn format_report(report: [u8; 64]) -> str {
+    let out = ""
+    for row in 0..4u64 {
+        if row > 0 {
+            out.push("\n")
+        }
+        for col in 0..16u64 {
+            if col > 0 {
+                out.push(" ")
+            }
+            out.push(hex_upper_byte(report[row * 16 + col]))
+        }
+    }
+    out
+}
+
+/// Debug-style name for a protocol parse error (matches Rust's `{:?}`).
+priv fn protocol_error_debug(e: m725.protocol.ProtocolError) -> str {
+    match e {
+        .PayloadTooLong { len, max } => "PayloadTooLong { len: ${len}, max: ${max} }"
+        .BadReportId { actual } => "BadReportId { actual: ${actual} }"
+        .ReservedByteNonZero { actual } => "ReservedByteNonZero { actual: ${actual} }"
+        .PayloadLengthTooLarge { len, max } => "PayloadLengthTooLarge { len: ${len}, max: ${max} }"
+        .ChecksumMismatch { stored, computed } => "ChecksumMismatch { stored: ${stored}, computed: ${computed} }"
+    }
+}
+
+/// Full 64-byte listing of each packet with its decoded request header.
+pub fn format_packets(packets: [[u8; 64]]) -> str {
+    let out = ""
+    for i in 0..packets.len() {
+        let packet = packets[i]
+        let parsed = try m725.protocol.parse_request(packet)
+        match parsed {
+            .Ok(req) => {
+                out.push("packet ${i}: opcode=0x${hex_upper_byte(req.opcode)} len=${req.len} offset=${req.offset}\n")
+            }
+            .Err(e) => {
+                out.push("packet ${i}: invalid request (${protocol_error_debug(e)})\n")
+            }
+        }
+        out.push(format_report(packet))
+        out.push("\n")
+    }
+    out
+}
+
+/// One changed byte between two blocks.
+@derive(Copy, Eq, Show)
+pub struct ByteDiff {
+    pub offset: u64
+    pub old: u8
+    pub new: u8
+}
+
+/// Byte offsets where two equal-length blocks differ, in ascending order.
+pub fn diff_bytes(old: [u8], new: [u8]) -> Vec<ByteDiff> {
+    let out: Vec<ByteDiff> = []
+    let n = if old.len() < new.len() { old.len() } else { new.len() }
+    for i in 0..n {
+        if old[i] != new[i] {
+            out.push(ByteDiff { offset: i, old: old[i], new: new[i] })
+        }
+    }
+    out
+}
+
+/// Human-readable diff; one indented line per changed byte.
+pub fn format_diff(old: [u8], new: [u8]) -> str {
+    let diffs = diff_bytes(old, new)
+    if diffs.len() == 0 {
+        return "  (no byte changes)"
+    }
+    let out = ""
+    for i in 0..diffs.len() {
+        if i > 0 {
+            out.push("\n")
+        }
+        let d = diffs[i]
+        out.push("  byte ${d.offset} (0x${std.text.fmt_hex_u64_upper(d.offset, 2)}): 0x${hex_upper_byte(d.old)} -> 0x${hex_upper_byte(d.new)}")
+    }
+    out
+}
+
+/// Decoded settings block, marking unknown raw bytes honestly.
+pub fn format_settings(block: m725.protocol.SettingsBlock) -> str {
+    let out = "settings:"
+    match block.polling() {
+        .Some(rate) => {
+            out.push("\n  polling: ${rate.hz()} Hz (byte ${m725.protocol.POLLING_OFFSET} = 0x${hex_upper_byte(block.polling_raw())})")
+        }
+        .None => {
+            out.push("\n  polling: unknown code 0x${hex_upper_byte(block.polling_raw())} (byte ${m725.protocol.POLLING_OFFSET})")
+        }
+    }
+    match block.debounce() {
+        .Some(debounce) => {
+            out.push("\n  debounce: ${debounce.ms()} ms (byte ${m725.protocol.DEBOUNCE_OFFSET} = 0x${hex_upper_byte(block.debounce_raw())})")
+        }
+        .None => {
+            out.push("\n  debounce: unknown code 0x${hex_upper_byte(block.debounce_raw())} (byte ${m725.protocol.DEBOUNCE_OFFSET})")
+        }
+    }
+    for field in m725.protocol.SLEEP_FIELDS {
+        let raw = block.sleep_minutes(field)
+        let offset = field.offset()
+        let found: Option<m725.protocol.SleepOption> = .None
+        for option in m725.protocol.sleep_options(field) {
+            if option.minutes == raw {
+                found = .Some(option)
+            }
+        }
+        match found {
+            .Some(option) => {
+                if option.confirmed {
+                    out.push("\n  sleep ${field.label()}: ${raw} min (byte ${offset} = 0x${hex_upper_byte(raw)})")
+                } else {
+                    out.push("\n  sleep ${field.label()}: ${raw} min (byte ${offset} = 0x${hex_upper_byte(raw)}) [not captured]")
+                }
+            }
+            .None => {
+                out.push("\n  sleep ${field.label()}: unlisted ${raw} min (byte ${offset} = 0x${hex_upper_byte(raw)}, preserved)")
+            }
+        }
+    }
+    let active = block.active_preset_index()
+    if active.to_u64() < m725.protocol.PRESET_COUNT {
+        out.push("\n  active preset: ${active + 1u8} (Dpi${active + 1u8})")
+    } else {
+        out.push("\n  active preset: invalid index ${active} (byte ${m725.protocol.ACTIVE_PRESET_OFFSET})")
+    }
+    for index in 0..m725.protocol.PRESET_COUNT {
+        let preset = block.preset(index) catch { _ => m725.protocol.Preset { enabled_raw: 0, dpi_encoded: 0, dpi: .None, second_raw: 0, rgb: [0, 0, 0] } }
+        let enabled = if preset.enabled_raw == 0x00 {
+            "[disabled]"
+        } else if preset.enabled_raw == 0x01 {
+            "[enabled]"
+        } else {
+            "[enable byte 0x${hex_upper_byte(preset.enabled_raw)}]"
+        }
+        let dpi = match preset.dpi {
+            .Some(v) => "DPI ${v} (encoded 0x${hex_upper_u16(preset.dpi_encoded)})"
+            .None => "DPI invalid encoding (0x${hex_upper_u16(preset.dpi_encoded)})"
+        }
+        out.push("\n  Dpi${index + 1} ${enabled}: ${dpi}, second 0x${hex_upper_u16(preset.second_raw)} (${preset.second_raw}), RGB #${hex_upper_byte(preset.rgb[0])}${hex_upper_byte(preset.rgb[1])}${hex_upper_byte(preset.rgb[2])}")
+    }
+    out
+}
+
+/// Decoded key map: one line per non-zero record, zero runs collapsed.
+pub fn format_keymap(block: m725.protocol.KeyMapBlock) -> str {
+    let out = "keymap:"
+    let codes = block.codes()
+    let i: u64 = 0
+    while i < codes.len() {
+        if codes[i] == 0 {
+            let start = i
+            while i < codes.len() && codes[i] == 0 {
+                i = i + 1
+            }
+            let end = i - 1
+            if start == end {
+                out.push("\n  [${start}] 0x000000 (empty)")
+            } else {
+                out.push("\n  [${start}..${end}] 0x000000 (empty)")
+            }
+        } else {
+            let code = codes[i]
+            let desc = match m725.protocol.decode_key_action(code) {
+                .Some(action) => {
+                    let shown = m725.protocol.action_display(action.clone())
+                    let support = support_label(m725.protocol.action_support(action))
+                    "${shown} (${support})"
+                }
+                .None => "unknown"
+            }
+            out.push("\n  [${i}] 0x${hex_upper_u24(code)} ${desc}")
+            i = i + 1
+        }
+    }
+    out
+}
+
+/// One enumerated HID device with a marker on the collections this tool opens.
+pub fn format_device_summary(device: m725.device.DeviceSummary) -> str {
+    let marker = if device.is_wired_config {
+        " [WIRED CONFIG]"
+    } else if device.is_receiver_config {
+        " [RECEIVER CONFIG]"
+    } else {
+        ""
+    }
+    let product = match device.product {
+        .Some(p) => std.text.fmt_quoted(p)
+        .None => "(unknown)"
+    }
+    "vid=0x${hex_upper_u16(device.vendor_id)} pid=0x${hex_upper_u16(device.product_id)} iface=${device.interface_number} usage=0x${hex_upper_u16(device.usage_page)}:0x${hex_upper_u16(device.usage)}${marker} product=${product} path=${device.path}"
+}
+
+/// Three-line `battery` command output: link, percentage and charging status.
+pub fn format_battery_report(kind: m725.device.LinkKind, reading: m725.protocol.BatteryReading) -> str {
+    "link: ${kind.label()}\nbattery: ${reading.percent}%\ncharging status: ${reading.power.label()}"
+}
+
+/// Human summary of a prepared macro payload: counts, per-macro steps, the
+/// payload hex and the `op15` packets built for `mode`.
+pub fn format_macro_upload(library: [m725.protocol.Macro], payload: [u8], chunks: [[u8; 64]], mode: m725.protocol.TransferMode) -> str {
+    let out = ""
+    let events: u64 = 0
+    for m in library {
+        events = events + m.events.len()
+    }
+    out.push("macro list: ${library.len()} macro(s), ${events} event(s), ${payload.len()} bytes (safety limit ${m725.protocol.MACRO_PAYLOAD_MAX} bytes)\n")
+    for i in 0..library.len() {
+        let m = library[i]
+        out.push("  macro ${i} ${std.text.fmt_quoted(m.name)} (${m.events.len()} step(s)):\n")
+        for j in 0..m.events.len() {
+            let event = m.events[j]
+            let support = match m725.protocol.macro_event_support(event) {
+                .Confirmed => ""
+                .Experimental => " [experimental]"
+                other => " [${support_label(other)}]"
+            }
+            let dir = if event.down { "down" } else { "up" }
+            out.push("    ${j + 1}. ${m725.protocol.macro_event_label(event)} ${dir} ${event.delay_ms} ms${support}\n")
+        }
+    }
+    out.push("payload hex (${payload.len()} bytes): ${hex_lower(payload)}\n")
+    let where_ = match mode {
+        .Wired => "single op15 packet, wired (max 56 bytes)"
+        .Receiver => "24-byte op15 chunks, 2.4 GHz receiver"
+    }
+    out.push("op15 upload packets (${where_}): ${chunks.len()} packet(s)\n")
+    out.push(format_packets(chunks))
+    out
+}

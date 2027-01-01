@@ -1,0 +1,311 @@
+namespace m725.gui
+
+// Native GUI operations: device refresh/apply, storage, and message update.
+
+pub fn app_clone_macros(src: [m725.protocol.Macro]) -> Vec<m725.protocol.Macro> {
+    let out: Vec<m725.protocol.Macro> = []
+    for i in 0..src.len() {
+        out.push(src[i].clone())
+    }
+    out
+}
+
+pub fn app_clone_strs(src: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..src.len() {
+        out.push(src[i].clone())
+    }
+    out
+}
+
+pub fn app_now_secs() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000_000u64
+}
+
+pub fn app_reload_backups(mut state: AppState) needs { std.sys.Env, std.sys.Fs } {
+    let dir = backups_dir()
+    let list = list_backups(dir) catch {
+        e => {
+            state.backups_error = .Some(e.message)
+            state.backups = []
+            return
+        }
+    }
+    state.backups_error = .None
+    state.backups = list
+}
+
+pub fn app_reload_profiles(mut state: AppState) needs { std.sys.Env, std.sys.Fs } {
+    let dir = profiles_dir()
+    let list = list_profiles(dir) catch {
+        e => {
+            state.profiles_error = .Some(e.message)
+            state.profiles = []
+            return
+        }
+    }
+    state.profiles_error = .None
+    state.profiles = list
+}
+
+pub fn app_reload_macros(mut state: AppState) needs { std.sys.Env, std.sys.Fs } {
+    let dir = macros_dir()
+    let loaded = load_library(dir) catch {
+        e => {
+            state.macros_error = .Some(e.message)
+            return
+        }
+    }
+    match loaded {
+        .Some(list) => {
+            state.macros_error = .None
+            state.applied_library = app_clone_macros(list)
+            state.macros = list
+        }
+        .None => {
+            state.macros_error = .None
+        }
+    }
+}
+
+pub fn app_save_macros(mut state: AppState) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let dir = macros_dir()
+    save_library(dir, state.macros) catch {
+        e => {
+            state.macros_error = .Some(e.message)
+            return false
+        }
+    }
+    state.macros_error = .None
+    true
+}
+
+pub fn app_toast(mut state: AppState, kind: CalloutKind, title: str, lines: Vec<str>) {
+    state.toast = .Some(AppToast { kind, title: title.clone(), lines: lines.clone() })
+}
+
+pub fn app_adopt_snapshot(mut state: AppState, snapshot: m725.device.Snapshot) {
+    let draft = Draft.new(snapshot)
+    state.snapshot = .Some(snapshot)
+    state.draft = .Some(draft)
+    state.selected_profile = .None
+}
+
+pub fn app_adopt_events(mut state: AppState, events: Vec<Event>) {
+    for i in 0..events.len() {
+        let event = events[i].clone()
+        match event {
+            .Busy(message) => state.busy = .Some(message)
+            .Link(kind) => {
+                let (new_link, new_battery) = adopt_link(state.link, state.battery.clone(), kind)
+                state.link = new_link
+                state.battery = new_battery
+            }
+            .Battery(result) => {
+                state.battery = .Some(match result {
+                    .Ok(reading) => battery_reading_ui(reading.percent, reading.power)
+                    .Err(reason) => battery_unavailable_ui(reason)
+                })
+            }
+            .Refreshed(result) => match result {
+                .Ok(snapshot) => {
+                    state.busy = .None
+                    state.load_error = .None
+                    state.inline_error = .None
+                    app_adopt_snapshot(mut state, snapshot)
+                }
+                .Err(message) => {
+                    state.busy = .None
+                    state.link = .None
+                    state.battery = .None
+                    state.load_error = .Some(message)
+                }
+            }
+            .Applied(result) => match result {
+                .Ok(report) => {
+                    state.busy = .None
+                    state.modal = .None
+                    state.modal_error = .None
+                    let old: Option<m725.device.Snapshot> = match state.snapshot {
+                        .Some(s) => .Some(s)
+                        .None => .None
+                    }
+                    let request: Option<ApplyRequest> = match move state.pending_request {
+                        .Some(r) => {
+                            state.pending_request = .None
+                            .Some(r)
+                        }
+                        .None => {
+                            state.pending_request = .None
+                            .None
+                        }
+                    }
+                    let uploaded = report.macro_uploaded
+                    let feedback = ApplyReport {
+                        macro_uploaded: report.macro_uploaded
+                        settings_applied: report.settings_applied
+                        keymap_applied: report.keymap_applied
+                        settings_verdict: report.settings_verdict.clone()
+                        keymap_verdict: report.keymap_verdict.clone()
+                        snapshot: .None
+                        warnings: app_clone_strs(report.warnings)
+                    }
+                    let (kind, detail) = compact_apply_feedback(feedback)
+                    match (old, request) {
+                        (.Some(old_snap), .Some(req)) => {
+                            let next = snapshot_after_apply(old_snap, req, report)
+                            app_adopt_snapshot(mut state, next)
+                        }
+                        _ => match report.snapshot {
+                            .Some(next) => app_adopt_snapshot(mut state, next)
+                            .None => {}
+                        }
+                    }
+                    if uploaded is .Some(_) {
+                        state.applied_library = app_clone_macros(state.macros)
+                    }
+                    state.inline_error = .None
+                    let lines: Vec<str> = []
+                    match uploaded {
+                        .Some(bytes) => lines.push("Macro list uploaded (${bytes} bytes).")
+                        .None => {}
+                    }
+                    app_toast(mut state, kind, "Applied", detail)
+                }
+                .Err(message) => {
+                    state.busy = .None
+                    state.pending_request = .None
+                    let lines: Vec<str> = [message]
+                    app_toast(mut state, .Error, "Apply failed", lines)
+                }
+            }
+        }
+    }
+}
+
+pub fn app_refresh(mut state: AppState) needs { DeviceIo, std.sys.Clock } {
+    if state.busy is .Some(_) { return }
+    state.busy = .Some("Reading from mouse...".clone())
+    state.modal_error = .None
+    state.inline_error = .None
+    let events = process_command(mut state.device, .Refresh)
+    app_adopt_events(mut state, events)
+}
+
+pub fn app_refresh_request(mut state: AppState) needs { DeviceIo, std.sys.Clock } {
+    if state.busy is .Some(_) { return }
+    let pending = match state.draft {
+        .Some(d) => d.has_pending()
+        .None => false
+    }
+    if pending {
+        state.modal_error = .None
+        state.modal = .Some(.ConfirmDiscardAndRead)
+    } else {
+        app_refresh(mut state)
+    }
+}
+
+pub fn app_send_apply(
+    mut state: AppState,
+    move request: ApplyRequest,
+) needs { DeviceIo, std.sys.Clock } {
+    if state.busy is .Some(_) { return }
+    state.inline_error = .None
+    let clone_req = ApplyRequest {
+        settings: request.settings
+        keymap: request.keymap
+        previous_keymap: request.previous_keymap
+        macro_upload: match request.macro_upload {
+            .Some(bytes) => {
+                let copy: Vec<u8> = []
+                for b in bytes { copy.push(b) }
+                .Some(copy)
+            }
+            .None => .None
+        }
+    }
+    state.pending_request = .Some(clone_req)
+    state.busy = .Some("Applying changes...".clone())
+    let events = process_command(mut state.device, .Apply(request))
+    app_adopt_events(mut state, events)
+}
+
+pub fn app_apply_pending(mut state: AppState) needs { DeviceIo, std.sys.Clock } {
+    if state.busy is .Some(_) { return }
+    let draft = match state.draft {
+        .Some(d) => d
+        .None => {
+            let lines: Vec<str> = ["No mouse state is loaded.".clone()]
+            app_toast(mut state, .Error, "Could not apply changes", lines)
+            return
+        }
+    }
+    let upload = match draft.plan_macro_upload(state.macros, state.applied_library) {
+        .Ok(u) => u
+        .Err(e) => {
+            let msg = e.clone()
+            state.inline_error = .Some(e)
+            let lines: Vec<str> = [msg]
+            app_toast(mut state, .Error, "Could not apply changes", lines)
+            return
+        }
+    }
+    let request = ApplyRequest {
+        settings: draft.settings_target()
+        keymap: draft.keymap_target()
+        previous_keymap: draft.previous_keymap()
+        macro_upload: upload
+    }
+    if request.settings.is_none() && request.keymap.is_none() && request.macro_upload.is_none() {
+        return
+    }
+    app_send_apply(mut state, move request)
+}
+
+pub fn app_restore_apply(
+    mut state: AppState,
+    backup: m725.cli.Backup,
+    label: str,
+    profile: Option<str>,
+) needs { DeviceIo, std.sys.Clock } {
+    if state.busy is .Some(_) { return }
+    let snapshot = match state.snapshot {
+        .Some(s) => s
+        .None => return
+    }
+    let draft = Draft.from_backup(snapshot, backup, label)
+    let upload = match draft.plan_macro_upload(state.macros, state.applied_library) {
+        .Ok(u) => u
+        .Err(e) => {
+            state.modal_error = .Some(e)
+            return
+        }
+    }
+    let request = ApplyRequest {
+        settings: draft.settings_target()
+        keymap: draft.keymap_target()
+        previous_keymap: draft.previous_keymap()
+        macro_upload: upload
+    }
+    state.draft = .Some(draft)
+    state.inline_error = .None
+    state.modal = .None
+    state.modal_error = .None
+    state.selected_profile = profile.clone()
+    app_send_apply(mut state, move request)
+}
+
+pub fn app_startup(
+    move device: DeviceState,
+    demo_mode: bool,
+) -> AppState needs { DeviceIo, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let state = app_state_new(move device, demo_mode)
+    state.theme_mode = load_mode()
+    state.system_dark = true
+    app_reload_backups(mut state)
+    app_reload_profiles(mut state)
+    app_reload_macros(mut state)
+    app_refresh(mut state)
+    state
+}

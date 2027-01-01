@@ -1,0 +1,94 @@
+namespace m725.cli
+
+// Packet plans for settings and key-map writes over each transfer mode.
+// These are the exact dry-run packets printed by the CLI.
+
+/// Packet plan for a settings write over `mode`.
+///
+/// Wired: `[begin, op06 56@0, op06 30@56, end]` (4 packets). Receiver:
+/// `[opAA, begin, opAA, op06 24@0, 24@24, 24@48, 14@72, opAA, end]` (9
+/// packets; `receiver_write_2g`).
+pub fn settings_write_packets_for(block: m725.protocol.SettingsBlock, mode: m725.protocol.TransferMode) -> Vec<[u8; 64]> {
+    match mode {
+        .Wired => {
+            let chunks = m725.protocol.write_settings_chunks(block.write_bytes())
+            let out: Vec<[u8; 64]> = [m725.protocol.begin(), chunks[0], chunks[1], m725.protocol.end()]
+            out
+        }
+        .Receiver => {
+            let chunks = m725.protocol.write_settings_chunks_for(block.write_bytes(), .Receiver)
+            let out: Vec<[u8; 64]> = [
+                m725.protocol.handshake(),
+                m725.protocol.begin(),
+                m725.protocol.handshake(),
+                chunks[0],
+                chunks[1],
+                chunks[2],
+                chunks[3],
+                m725.protocol.handshake(),
+                m725.protocol.end(),
+            ]
+            out
+        }
+    }
+}
+
+/// The four wired packets a settings write sends: begin, two `op06` chunks,
+/// end. Receiver writes use `settings_write_packets_for`.
+pub fn settings_write_packets(block: m725.protocol.SettingsBlock) -> Vec<[u8; 64]> {
+    settings_write_packets_for(block, .Wired)
+}
+
+/// Packet plan for a key-map write over `mode`.
+///
+/// Wired: two `op03` descriptor reads, begin, three `op09` chunks, end (7
+/// packets; captured `08_button_map` save flow). Receiver: `opAA`, `op03`
+/// 24@0+10@24, `opAA`, `op03` 24@0+10@24, `opAA`, begin, `opAA`, six `op09`
+/// chunks (24x5 + 6@120), `opAA`, end (17 packets; `receiver_keymap_2g`).
+pub fn keymap_write_packets_for(block: m725.protocol.KeyMapBlock, mode: m725.protocol.TransferMode) -> Vec<[u8; 64]> {
+    match mode {
+        .Wired => {
+            let chunks = m725.protocol.write_keymap_chunks(block.bytes)
+            let out: Vec<[u8; 64]> = [
+                m725.protocol.read_descriptor(),
+                m725.protocol.read_descriptor(),
+                m725.protocol.begin(),
+                chunks[0],
+                chunks[1],
+                chunks[2],
+                m725.protocol.end(),
+            ]
+            out
+        }
+        .Receiver => {
+            let chunks = m725.protocol.write_keymap_chunks_for(block.bytes, .Receiver)
+            let desc = m725.protocol.read_descriptor_for(.Receiver)
+            let out: Vec<[u8; 64]> = [
+                m725.protocol.handshake(),
+                desc[0],
+                desc[1],
+                m725.protocol.handshake(),
+                desc[0],
+                desc[1],
+                m725.protocol.handshake(),
+                m725.protocol.begin(),
+                m725.protocol.handshake(),
+                chunks[0],
+                chunks[1],
+                chunks[2],
+                chunks[3],
+                chunks[4],
+                chunks[5],
+                m725.protocol.handshake(),
+                m725.protocol.end(),
+            ]
+            out
+        }
+    }
+}
+
+/// The seven wired packets a key-map write sends. Receiver writes use
+/// `keymap_write_packets_for`.
+pub fn keymap_write_packets(block: m725.protocol.KeyMapBlock) -> Vec<[u8; 64]> {
+    keymap_write_packets_for(block, .Wired)
+}

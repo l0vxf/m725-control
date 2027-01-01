@@ -1,0 +1,42 @@
+namespace m725.protocol
+
+// Device identity (CONFIRMED, PROTOCOL.md section 1).
+pub const VID: u16 = 0x320F
+pub const PID_WIRED: u16 = 0x226E
+pub const PID_RECEIVER: u16 = 0x226F
+pub const USAGE_PAGE: u16 = 0xFF1C
+pub const USAGE: u16 = 0x0092
+
+// 64-byte report layout (CONFIRMED, PROTOCOL.md section 2).
+pub const REPORT_ID: u8 = 0x04
+pub const REPORT_LEN: u64 = 64
+pub const HEADER_LEN: u64 = 8
+pub const MAX_PAYLOAD: u64 = 56
+
+// Confirmed opcodes only (PROTOCOL.md section 4).
+pub const OP_BEGIN: u8 = 0x01
+pub const OP_END: u8 = 0x02
+pub const OP_READ_DESCRIPTOR: u8 = 0x03
+pub const OP_READ_SETTINGS: u8 = 0x05
+pub const OP_WRITE_SETTINGS: u8 = 0x06
+pub const OP_READ_KEYMAP: u8 = 0x07
+pub const OP_WRITE_KEYMAP: u8 = 0x09
+pub const OP_WRITE_MACROS: u8 = 0x15
+pub const OP_POLL: u8 = 0x1A
+pub const OP_HANDSHAKE: u8 = 0xAA
+
+pub fn hex2(v: u8) -> str {
+    let hi = (v >> 4) & 0xF
+    let lo = v & 0xF
+    let a = if hi < 10 { "0" } else if hi == 10 { "A" } else if hi == 11 { "B" } else if hi == 12 { "C" } else if hi == 13 { "D" } else if hi == 14 { "E" } else { "F" }
+    let b = if lo < 10 { "0" } else if lo == 10 { "A" } else if lo == 11 { "B" } else if lo == 12 { "C" } else if lo == 13 { "D" } else if lo == 14 { "E" } else { "F" }
+    let hs = if hi < 10 { "${hi}" } else { a }
+    let ls = if lo < 10 { "${lo}" } else { b }
+    "${hs}${ls}"
+}
+@derive(Eq, Show)
+pub struct TextError { pub message: str }
+
+pub fn TextError.message(v: TextError) -> str { v.message.clone() }
+
+pub fn text_err(message: str) -> TextError { TextError { message: message.clone() } }

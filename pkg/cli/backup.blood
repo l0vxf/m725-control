@@ -1,0 +1,79 @@
+namespace m725.cli
+
+// Version-1 text backup: three `key=hex` lines plus comments.
+//
+// The descriptor is stored for completeness but restore never writes it
+// (no write path for the descriptor was ever observed).
+
+@derive(Copy, Eq)
+pub struct Backup {
+    pub settings: m725.protocol.SettingsBlock
+    pub keymap: m725.protocol.KeyMapBlock
+    pub descriptor: m725.protocol.DescriptorBlock
+}
+
+pub fn Backup.from_snapshot(snapshot: m725.device.Snapshot) -> Backup {
+    Backup {
+        settings: snapshot.settings
+        keymap: snapshot.keymap
+        descriptor: snapshot.descriptor
+    }
+}
+
+pub fn Backup.to_text(b: Backup) -> str {
+    "# m725-cli backup v1 - Redragon M725-LIT (wired)\nsettings=${hex_lower(b.settings.bytes)}\nkeymap=${hex_lower(b.keymap.bytes)}\ndescriptor=${hex_lower(b.descriptor.bytes)}\n"
+}
+
+pub fn Backup.from_text(text: str) -> Backup fails { CliError } {
+    let settings_bytes: Option<[u8; 86]> = .None
+    let keymap_bytes: Option<[u8; 126]> = .None
+    let descriptor_bytes: Option<[u8; 34]> = .None
+    let lines = std.text.lines(text)
+    for i in 0..lines.len() {
+        let lineno = i + 1
+        let line = lines[i].trim()
+        if line.len() == 0 || line.starts_with("#") {
+            continue
+        }
+        let at = std.text.find(line, "=") catch {
+            _ => fail err("line ${lineno}: expected key=value, got ${std.text.fmt_quoted(line)}")
+        }
+        let key = std.text.ascii_lower_str(line[0..at].trim())
+        let value = line[at + 1..].trim()
+        if key == "settings" {
+            if settings_bytes is .Some(_) {
+                fail err("line ${lineno}: duplicate key settings")
+            }
+            settings_bytes = .Some(parse_hex_86(value, "settings")?)
+        } else if key == "keymap" {
+            if keymap_bytes is .Some(_) {
+                fail err("line ${lineno}: duplicate key keymap")
+            }
+            keymap_bytes = .Some(parse_hex_126(value, "keymap")?)
+        } else if key == "descriptor" {
+            if descriptor_bytes is .Some(_) {
+                fail err("line ${lineno}: duplicate key descriptor")
+            }
+            descriptor_bytes = .Some(parse_hex_34(value, "descriptor")?)
+        } else {
+            fail err("line ${lineno}: unknown key ${std.text.fmt_quoted(key)} (expected settings, keymap or descriptor)")
+        }
+    }
+    let settings = match settings_bytes {
+        .Some(v) => v
+        .None => fail err("missing settings= line (86 bytes of hex)")
+    }
+    let keymap = match keymap_bytes {
+        .Some(v) => v
+        .None => fail err("missing keymap= line (126 bytes of hex)")
+    }
+    let descriptor = match descriptor_bytes {
+        .Some(v) => v
+        .None => fail err("missing descriptor= line (34 bytes of hex)")
+    }
+    Backup {
+        settings: m725.protocol.SettingsBlock.from_bytes(settings)
+        keymap: m725.protocol.KeyMapBlock.from_bytes(keymap)
+        descriptor: m725.protocol.DescriptorBlock.from_bytes(descriptor)
+    }
+}

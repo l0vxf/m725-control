@@ -1,0 +1,224 @@
+namespace m725.protocol
+
+// Request builders for the captured transactions and allowlist of chunk shapes.
+
+pub const DESCRIPTOR_LEN: u64 = 34
+pub const SETTINGS_LEN: u64 = 86
+pub const KEYMAP_LEN: u64 = 126
+pub const KEYMAP_RECORDS: u64 = 42
+pub const POLL_DATA_LEN: u64 = 2
+pub const MACRO_RECEIVER_CHUNK: u64 = 24
+
+@derive(Copy, Eq, Show)
+pub enum MacroChunkError {
+    Empty
+    WiredTooLong { len: u64, max: u64 }
+    TooLong { len: u64, max: u64 }
+}
+
+pub fn MacroChunkError.message(v: MacroChunkError) -> str {
+    match v {
+        .Empty => "refusing to upload an empty macro list (never captured)"
+        .WiredTooLong { len, max } => "macro payload is ${len} bytes; over the wired USB cable only a single op15 packet of at most ${max} bytes was captured (use the 2.4 GHz receiver or shorten the macro list)"
+        .TooLong { len, max } => "macro payload is ${len} bytes; at most ${max} bytes fit the u16 request offset"
+    }
+}
+
+priv fn req_ok(opcode: u8, offset: u16, payload: [u8]) -> [u8; 64] {
+    build_request(opcode, offset, payload) ?? [0u8; 64]
+}
+
+priv fn req(opcode: u8, offset: u16, payload: [u8]) -> [u8; 64] {
+    build_request(opcode, offset, payload) ?? [0u8; 64]
+}
+
+pub fn begin() -> [u8; 64] { req(OP_BEGIN, 0, []) }
+
+pub fn end() -> [u8; 64] { req(OP_END, 0, []) }
+
+pub fn poll() -> [u8; 64] { req(OP_POLL, 0, [0u8, 0u8]) }
+
+pub fn handshake() -> [u8; 64] { req(OP_HANDSHAKE, 0, []) }
+
+@derive(Copy, Eq, Show)
+pub enum TransferMode { Wired, Receiver }
+
+pub fn read_descriptor() -> [u8; 64] { req(OP_READ_DESCRIPTOR, 0, zeroes(34)) }
+
+priv fn zeroes(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for _ in 0..n {
+        v.push(0u8)
+    }
+    v
+}
+
+pub fn read_descriptor_for(mode: TransferMode) -> Vec<[u8; 64]> {
+    match mode {
+        .Wired => [read_descriptor()]
+        .Receiver => [req(OP_READ_DESCRIPTOR, 0, zeroes(24)), req(OP_READ_DESCRIPTOR, 24, zeroes(10))]
+    }
+}
+
+pub fn read_settings_chunks() -> [[u8; 64]; 3] {
+    [
+        req(OP_READ_SETTINGS, 0, zeroes(1))
+        req(OP_READ_SETTINGS, 0, zeroes(56))
+        req(OP_READ_SETTINGS, 56, zeroes(30))
+    ]
+}
+
+pub fn read_settings_chunks_for(mode: TransferMode) -> Vec<[u8; 64]> {
+    match mode {
+        .Wired => [
+            req(OP_READ_SETTINGS, 0, zeroes(1))
+            req(OP_READ_SETTINGS, 0, zeroes(56))
+            req(OP_READ_SETTINGS, 56, zeroes(30))
+        ]
+        .Receiver => [
+            req(OP_READ_SETTINGS, 0, zeroes(1))
+            req(OP_READ_SETTINGS, 0, zeroes(24))
+            req(OP_READ_SETTINGS, 24, zeroes(24))
+            req(OP_READ_SETTINGS, 48, zeroes(24))
+            req(OP_READ_SETTINGS, 72, zeroes(14))
+        ]
+    }
+}
+
+pub fn write_settings_chunks(block: [u8; 86]) -> [[u8; 64]; 2] {
+    [
+        req(OP_WRITE_SETTINGS, 0, block[0..56])
+        req(OP_WRITE_SETTINGS, 56, block[56..86])
+    ]
+}
+
+pub fn write_settings_chunks_for(block: [u8; 86], mode: TransferMode) -> Vec<[u8; 64]> {
+    match mode {
+        .Wired => [
+            req(OP_WRITE_SETTINGS, 0, block[0..56])
+            req(OP_WRITE_SETTINGS, 56, block[56..86])
+        ]
+        .Receiver => [
+            req(OP_WRITE_SETTINGS, 0, block[0..24])
+            req(OP_WRITE_SETTINGS, 24, block[24..48])
+            req(OP_WRITE_SETTINGS, 48, block[48..72])
+            req(OP_WRITE_SETTINGS, 72, block[72..86])
+        ]
+    }
+}
+
+pub fn read_keymap_chunks() -> [[u8; 64]; 3] {
+    [
+        req(OP_READ_KEYMAP, 0, zeroes(56))
+        req(OP_READ_KEYMAP, 56, zeroes(56))
+        req(OP_READ_KEYMAP, 112, zeroes(14))
+    ]
+}
+
+pub fn read_keymap_chunks_for(mode: TransferMode) -> Vec<[u8; 64]> {
+    match mode {
+        .Wired => [
+            req(OP_READ_KEYMAP, 0, zeroes(56))
+            req(OP_READ_KEYMAP, 56, zeroes(56))
+            req(OP_READ_KEYMAP, 112, zeroes(14))
+        ]
+        .Receiver => [
+            req(OP_READ_KEYMAP, 0, zeroes(24))
+            req(OP_READ_KEYMAP, 24, zeroes(24))
+            req(OP_READ_KEYMAP, 48, zeroes(24))
+            req(OP_READ_KEYMAP, 72, zeroes(24))
+            req(OP_READ_KEYMAP, 96, zeroes(24))
+            req(OP_READ_KEYMAP, 120, zeroes(6))
+        ]
+    }
+}
+
+pub fn write_keymap_chunks(block: [u8; 126]) -> [[u8; 64]; 3] {
+    [
+        req(OP_WRITE_KEYMAP, 0, block[0..56])
+        req(OP_WRITE_KEYMAP, 56, block[56..112])
+        req(OP_WRITE_KEYMAP, 112, block[112..126])
+    ]
+}
+
+pub fn write_keymap_chunks_for(block: [u8; 126], mode: TransferMode) -> Vec<[u8; 64]> {
+    match mode {
+        .Wired => [
+            req(OP_WRITE_KEYMAP, 0, block[0..56])
+            req(OP_WRITE_KEYMAP, 56, block[56..112])
+            req(OP_WRITE_KEYMAP, 112, block[112..126])
+        ]
+        .Receiver => [
+            req(OP_WRITE_KEYMAP, 0, block[0..24])
+            req(OP_WRITE_KEYMAP, 24, block[24..48])
+            req(OP_WRITE_KEYMAP, 48, block[48..72])
+            req(OP_WRITE_KEYMAP, 72, block[72..96])
+            req(OP_WRITE_KEYMAP, 96, block[96..120])
+            req(OP_WRITE_KEYMAP, 120, block[120..126])
+        ]
+    }
+}
+
+pub fn write_macro_chunks_for(payload: [u8], mode: TransferMode) -> Vec<[u8; 64]> fails { MacroChunkError } {
+    if payload.len() == 0 {
+        fail .Empty
+    }
+    match mode {
+        .Wired => {
+            if payload.len() > 56 {
+                fail .WiredTooLong { len: payload.len(), max: 56 }
+            }
+            [req(OP_WRITE_MACROS, 0, payload)]
+        }
+        .Receiver => {
+            if payload.len() > 65535 {
+                fail .TooLong { len: payload.len(), max: 65535 }
+            }
+            let out: Vec<[u8; 64]> = []
+            let off: u64 = 0
+            while off < payload.len() {
+                let end = if off + 24 < payload.len() { off + 24 } else { payload.len() }
+                out.push(req(OP_WRITE_MACROS, off.to_u16(), payload[off..end]))
+                off = off + 24
+            }
+            out
+        }
+    }
+}
+
+pub fn is_captured_shape(mode: TransferMode, opcode: u8, len: u8, offset: u16) -> bool {
+    match mode {
+        .Wired => {
+            if opcode == OP_WRITE_MACROS {
+                return len >= 1 && len <= 56 && offset == 0
+            }
+            match (opcode, len, offset) {
+                (OP_BEGIN, 0, 0) | (OP_END, 0, 0) | (OP_POLL, 2, 0)
+                | (OP_READ_DESCRIPTOR, 34, 0)
+                | (OP_READ_SETTINGS, 1, 0) | (OP_READ_SETTINGS, 56, 0) | (OP_READ_SETTINGS, 30, 56)
+                | (OP_WRITE_SETTINGS, 56, 0) | (OP_WRITE_SETTINGS, 30, 56)
+                | (OP_READ_KEYMAP, 56, 0) | (OP_READ_KEYMAP, 56, 56) | (OP_READ_KEYMAP, 14, 112)
+                | (OP_WRITE_KEYMAP, 56, 0) | (OP_WRITE_KEYMAP, 56, 56) | (OP_WRITE_KEYMAP, 14, 112) => true
+                _ => false
+            }
+        }
+        .Receiver => {
+            if opcode == OP_WRITE_MACROS {
+                return len >= 1 && len <= 24 && offset % 24 == 0
+            }
+            match (opcode, len, offset) {
+                (OP_BEGIN, 0, 0) | (OP_END, 0, 0) | (OP_POLL, 2, 0) | (OP_HANDSHAKE, 0, 0)
+                | (OP_READ_DESCRIPTOR, 24, 0) | (OP_READ_DESCRIPTOR, 10, 24)
+                | (OP_READ_SETTINGS, 1, 0) | (OP_READ_SETTINGS, 24, 0) | (OP_READ_SETTINGS, 24, 24)
+                | (OP_READ_SETTINGS, 24, 48) | (OP_READ_SETTINGS, 14, 72)
+                | (OP_WRITE_SETTINGS, 24, 0) | (OP_WRITE_SETTINGS, 24, 24)
+                | (OP_WRITE_SETTINGS, 24, 48) | (OP_WRITE_SETTINGS, 14, 72)
+                | (OP_READ_KEYMAP, 24, 0) | (OP_READ_KEYMAP, 24, 24) | (OP_READ_KEYMAP, 24, 48)
+                | (OP_READ_KEYMAP, 24, 72) | (OP_READ_KEYMAP, 24, 96) | (OP_READ_KEYMAP, 6, 120)
+                | (OP_WRITE_KEYMAP, 24, 0) | (OP_WRITE_KEYMAP, 24, 24) | (OP_WRITE_KEYMAP, 24, 48)
+                | (OP_WRITE_KEYMAP, 24, 72) | (OP_WRITE_KEYMAP, 24, 96) | (OP_WRITE_KEYMAP, 6, 120) => true
+                _ => false
+            }
+        }
+    }
+}

@@ -1,0 +1,870 @@
+namespace m725.gui
+
+// Native GUI drawing: pure reads of AppState into a ui.View<Msg>.
+
+priv fn kit_mode(dark: bool) -> ui.tokens.Theme {
+    if dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+}
+
+priv fn app_is_dark(state: AppState) -> bool {
+    is_dark_for(state.theme_mode, state.system_dark)
+}
+
+priv fn app_text(mut v: ui.View<Msg>, size: f32, face: u8, color: ui.Color, text: str, key: str) {
+    let st = v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color) })
+    v.text(key, text, st)
+}
+
+priv fn app_heading(mut v: ui.View<Msg>, key: str, title: str, subtitle: str, dark: bool) {
+    let palette = palette_for(if dark { .Dark } else { .Light }, true)
+    app_text(mut v, 20.0, ui.FACE_SEMIBOLD, palette.text.color(), title, key)
+    if subtitle.len() > 0 {
+        app_text(mut v, 12.0, ui.FACE_REGULAR, palette.text_muted.color(), subtitle, "${key}-sub")
+    }
+}
+
+priv fn app_callout_tone(kind: CalloutKind) -> ui.kit.FeedbackTone {
+    match kind {
+        .Info => .Info
+        .Success => .Ok
+        .Warning => .Warn
+        .Error => .Danger
+    }
+}
+
+priv fn app_page_tone(page: Page) -> ui.kit.CardTone {
+    match page {
+        _ => .Default
+    }
+}
+
+pub fn app_draw(state: AppState, mut v: ui.View<Msg>) {
+    let palette = palette_for(state.theme_mode, state.system_dark)
+    let root_st = v.style(ui.Style {
+        bg: .Some(palette.bg.color())
+        pad: ui.Insets.all(12.0)
+    })
+    v.col("app", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: root_st }, |mut v| {
+        app_header(state, mut v)
+        if state.inline_error is .Some(_) || state.load_error is .Some(_) {
+            app_errors(state, mut v)
+        }
+        v.row("body", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }, |mut v| {
+            app_sidebar(state, mut v)
+            let main_st = v.style(ui.Style {
+                bg: .Some(palette.panel.color())
+                pad: ui.Insets.all(12.0)
+                radius: 8.0
+            })
+            v.scroll("main", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: main_st }, |mut v| {
+                if state.modal is .Some(_) {
+                    app_modal_panel(state, mut v)
+                }
+                app_page(state, mut v)
+                app_toast_panel(state, mut v)
+            })
+        })
+    })
+}
+
+priv fn app_battery_text(state: AppState) -> str {
+    match state.battery {
+        .Some(b) => match b {
+            .Reading(reading) => "${reading.percent}%"
+            .Unavailable(reason) => "Battery unavailable"
+        }
+        .None => "Battery -"
+    }
+}
+
+priv fn app_has_pending(state: AppState) -> bool {
+    match state.draft {
+        .Some(d) => d.has_pending()
+        .None => false
+    }
+}
+
+priv fn app_header(state: AppState, mut v: ui.View<Msg>) {
+    let palette = palette_for(state.theme_mode, state.system_dark)
+    let dark = app_is_dark(state)
+    let theme = kit_mode(dark)
+    let busy = state.busy.is_some()
+    let pending = app_has_pending(state)
+    let has_snapshot = state.snapshot.is_some()
+    let header_st = v.style(ui.Style {
+        bg: .Some(palette.panel.color())
+        pad: ui.Insets.xy(14.0, 10.0)
+        radius: 8.0
+        border_w: 1.0
+        border: .Some(palette.border.color())
+    })
+    v.col("header", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: header_st }, |mut v| {
+        v.row("top", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+            app_heading(mut v, "title", "M725 Control", "Native configuration for the Redragon M725-LIT", dark)
+            v.spacer("grow", .Fill, .Fixed { pt: 0.0 })
+            let link_st = v.style(ui.Style { color: .Some(palette.text_secondary.color()), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
+            v.text("link", connected_pill_text(state.link), link_st)
+            let battery_st = v.style(ui.Style { color: .Some(palette.text_secondary.color()), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
+            v.text("battery", app_battery_text(state), battery_st)
+        })
+        v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            ui.kit.button(mut v, "read", "Read from mouse", ui.kit.ButtonStyle { kind: .Secondary, disabled: busy }, theme, Msg.Refresh)
+            ui.kit.button(mut v, "apply", "Apply changes", ui.kit.ButtonStyle { kind: .Primary, disabled: busy || !pending || !has_snapshot }, theme, Msg.Apply)
+            ui.kit.button(mut v, "discard", "Discard", ui.kit.ButtonStyle { kind: .Ghost, disabled: busy || !pending }, theme, Msg.Discard)
+            if has_page_defaults(state.page) {
+                ui.kit.button(mut v, "page-defaults", "Restore page defaults", ui.kit.ButtonStyle { kind: .Ghost, disabled: busy }, theme, Msg.RestorePageDefaults(state.page))
+            }
+            v.spacer("grow2", .Fill, .Fixed { pt: 0.0 })
+            let theme_label = "Theme: ${state.theme_mode.label()}"
+            ui.kit.button(mut v, "theme", theme_label, ui.kit.ButtonStyle { kind: .Ghost, disabled: false }, theme, Msg.ToggleThemeMenu)
+        })
+        if state.theme_open {
+            ui.kit.segments(mut v, "theme-seg", ["Light", "Dark", "System"], state.theme_mode.index(), 240.0, theme, |i| Msg.SetThemeMode(i))
+        }
+        if busy {
+            match state.busy {
+                .Some(message) => {
+                    let busy_st = v.style(ui.Style { color: .Some(palette.accent.color()), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
+                    v.text("busy", message, busy_st)
+                }
+                .None => {}
+            }
+        }
+    })
+}
+
+priv fn app_sidebar(state: AppState, mut v: ui.View<Msg>) {
+    let palette = palette_for(state.theme_mode, state.system_dark)
+    let dark = app_is_dark(state)
+    let theme = kit_mode(dark)
+    let counts = match state.draft {
+        .Some(d) => pending_counts_with_library(d, state.macros, state.applied_library)
+        .None => [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    }
+    let side_st = v.style(ui.Style {
+        bg: .Some(palette.sidebar.color())
+        pad: ui.Insets.all(10.0)
+        radius: 8.0
+        border_w: 1.0
+        border: .Some(palette.border.color())
+    })
+    v.col("sidebar", ui.Box { w: .Fixed { pt: 190.0 }, h: .Fill, gap: 6.0, style: side_st }, |mut v| {
+        ui.kit.section_heading(mut v, "nav-title", "PAGES", theme)
+        for page in PAGE_ALL {
+            let label = "${page.nav_label()}"
+            let count = counts[Page.index(page)]
+            if count > 0u64 {
+                label = "${label}  [${count}]"
+            }
+            let kind: ui.kit.ButtonKind = if state.page == page { .Primary } else { .Ghost }
+            ui.kit.button(mut v, "nav-${Page.index(page)}", label, ui.kit.ButtonStyle { kind, fill: true }, theme, Msg.Nav(page))
+        }
+        v.spacer("nav-grow", .Fill, .Fixed { pt: 0.0 })
+        if state.demo_mode {
+            let demo_st = v.style(ui.Style { color: .Some(palette.text_muted.color()), font: ui.Font.sized(11.0, ui.FACE_MEDIUM) })
+            v.text("demo", "Demo mode", demo_st)
+        }
+        ui.kit.button(mut v, "reset-app", "Reset all defaults", ui.kit.ButtonStyle { kind: .Ghost, disabled: state.busy.is_some() }, theme, Msg.RestoreAppDefaults)
+    })
+}
+
+priv fn app_errors(state: AppState, mut v: ui.View<Msg>) {
+    let theme = kit_mode(app_is_dark(state))
+    match state.inline_error {
+        .Some(message) => ui.kit.callout(mut v, "inline-error", .Danger, "Invalid change", message, theme)
+        .None => {}
+    }
+    match state.load_error {
+        .Some(message) => ui.kit.callout(mut v, "load-error", .Danger, "Mouse unavailable", message, theme)
+        .None => {}
+    }
+}
+
+priv fn app_join_lines(lines: [str]) -> str {
+    let out = ""
+    for i in 0..lines.len() {
+        if i > 0 { out = "${out}\n" }
+        out = "${out}${lines[i]}"
+    }
+    out
+}
+
+priv fn app_toast_panel(state: AppState, mut v: ui.View<Msg>) {
+    let theme = kit_mode(app_is_dark(state))
+    match state.toast {
+        .Some(t) => {
+            let message = app_join_lines(t.lines)
+            ui.kit.callout(mut v, "toast", app_callout_tone(t.kind), t.title, message, theme)
+            ui.kit.button(mut v, "toast-dismiss", "Dismiss", ui.kit.ButtonStyle { kind: .Ghost }, theme, Msg.DismissToast)
+        }
+        .None => {}
+    }
+}
+
+priv fn app_page(state: AppState, mut v: ui.View<Msg>) {
+    match state.page {
+        .Overview => app_page_overview(state, mut v)
+        .Presets => app_page_presets(state, mut v)
+        .Performance => app_page_performance(state, mut v)
+        .Buttons => app_page_buttons(state, mut v)
+        .Macros => app_page_macros(state, mut v)
+        .Backups => app_page_backups(state, mut v)
+        .About => app_page_about(state, mut v)
+    }
+}
+
+priv fn app_page_overview(state: AppState, mut v: ui.View<Msg>) {
+    let palette = palette_for(state.theme_mode, state.system_dark)
+    let dark = app_is_dark(state)
+    let theme = kit_mode(dark)
+    app_heading(mut v, "overview-title", Page.Overview.title(), Page.Overview.subtitle(), dark)
+    let draft: Option<Draft> = match state.draft {
+        .Some(d) => .Some(d.clone())
+        .None => .None
+    }
+    match draft {
+        .None => {
+            ui.kit.callout(mut v, "overview-empty", .Info, "No mouse state is loaded", "Use Read from mouse to load the connected device, or launch the demo build.", theme)
+            ui.kit.button(mut v, "overview-read", "Read from mouse", ui.kit.ButtonStyle { kind: .Primary, disabled: state.busy.is_some() }, theme, Msg.Refresh)
+        }
+        .Some(d) => {
+            let data = overview_data(d, state.macros, state.backups, state.profiles)
+            ui.kit.card_titled(mut v, "overview-active", "Mouse overview", "Live values from the current draft", .Default, theme, |mut v| {
+                let active = overview_active_value(data)
+                let active_caption = overview_active_caption(data)
+                app_text(mut v, 14.0, ui.FACE_SEMIBOLD, palette.text.color(), "Active profile stage ${data.active_stage + 1u64}: ${active}", "active-value")
+                app_text(mut v, 12.0, ui.FACE_REGULAR, palette.text_secondary.color(), active_caption, "active-caption")
+                let polling = overview_polling_value(data)
+                let polling_caption = overview_polling_caption(data)
+                app_text(mut v, 13.0, ui.FACE_MEDIUM, palette.text.color(), "Polling: ${polling}", "polling-value")
+                app_text(mut v, 12.0, ui.FACE_REGULAR, palette.text_secondary.color(), polling_caption, "polling-caption")
+                let primary_label = code_display_with_library(data.assigned_primary.to_u32(), state.macros)
+                app_text(mut v, 13.0, ui.FACE_MEDIUM, palette.text.color(), "Primary button: ${primary_label}", "primary-value")
+                app_text(mut v, 12.0, ui.FACE_REGULAR, palette.text_secondary.color(), "Saved backups: ${data.backup_count}  Profiles: ${data.profile_count}", "counts-value")
+            })
+            if data.callouts.len() > 0 {
+                ui.kit.card_titled(mut v, "overview-callouts", "Quick switches", "", .Default, theme, |mut v| {
+                    for i in 0..data.callouts.len() {
+                        let item = data.callouts[i]
+                        app_text(mut v, 12.5, ui.FACE_MEDIUM, palette.text.color(), "${item.name}: ${item.action}", "callout-${i}")
+                    }
+                })
+            }
+            let review = d.review_with_library(state.macros)
+            ui.kit.card_titled(mut v, "overview-review", "Pending changes", "${review.changes.len()} change(s) staged", .Default, theme, |mut v| {
+                if review.changes.len() == 0 {
+                    app_text(mut v, 12.5, ui.FACE_REGULAR, palette.text_secondary.color(), "The draft matches the mouse.", "review-clean")
+                }
+                for i in 0..review.changes.len() {
+                    let line = review.changes[i]
+                    app_text(mut v, 12.5, ui.FACE_REGULAR, palette.text.color(), "- ${line.text}", "review-line-${i}")
+                }
+                for i in 0..review.warnings.len() {
+                    app_text(mut v, 12.0, ui.FACE_REGULAR, palette.warning.color(), "Warning: ${review.warnings[i]}", "review-warn-${i}")
+                }
+            })
+        }
+    }
+}
+
+priv fn app_page_presets(state: AppState, mut v: ui.View<Msg>) {
+    let palette = palette_for(state.theme_mode, state.system_dark)
+    let dark = app_is_dark(state)
+    let theme = kit_mode(dark)
+    app_heading(mut v, "presets-title", Page.Presets.title(), Page.Presets.subtitle(), dark)
+    let draft: Option<Draft> = match state.draft {
+        .Some(d) => .Some(d.clone())
+        .None => .None
+    }
+    match draft {
+        .None => ui.kit.callout(mut v, "presets-empty", .Info, "No mouse state is loaded", "Read the mouse first.", theme)
+        .Some(d) => {
+            let active = d.active_preset_index().to_u64()
+            ui.kit.card_titled(mut v, "presets-active", "Active DPI stage", "The stage the DPI button cycles from", .Default, theme, |mut v| {
+                app_text(mut v, 13.0, ui.FACE_MEDIUM, palette.text.color(), "Current stage: Dpi${active + 1u64}", "active-stage")
+                v.row("active-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                    for index in 0..m725.protocol.PRESET_COUNT {
+                        let kind: ui.kit.ButtonKind = if index == active { .Primary } else { .Secondary }
+                        ui.kit.button(mut v, "active-${index}", "Dpi${index + 1u64}", ui.kit.ButtonStyle { kind, size: .Sm, disabled: state.busy.is_some() }, theme, Msg.SetActivePreset(index))
+                    }
+                })
+            })
+            for index in 0..m725.protocol.PRESET_COUNT {
+                match d.preset(index) {
+                    .Ok(preset) => {
+                        let title = "Dpi${index + 1u64}"
+                        let subtitle = if index == active { "Active stage" } else { "DPI stage" }
+                        let tone: ui.kit.CardTone = if index == active { .Elevated } else { .Default }
+                        ui.kit.card_titled(mut v, "preset-${index}", title, subtitle, tone, theme, |mut v| {
+                            ui.kit.switch(mut v, "enabled-${index}", "Stage enabled", preset.is_enabled(), Msg.TogglePresetEnabled(index), theme)
+                            let dpi_value = preset.dpi.unwrap_or(0u32).to_f32()
+                            let dpi_text = match preset.dpi {
+                                .Some(dpi) => "${dpi} DPI"
+                                .None => "Unknown DPI"
+                            }
+                            app_text(mut v, 12.5, ui.FACE_MEDIUM, palette.text_secondary.color(), dpi_text, "dpi-text-${index}")
+                            ui.kit.slider(mut v, "dpi-${index}", "DPI", dpi_value, ui.kit.SliderSpec { min: 100.0, max: 26000.0, step: 50.0, width: 340.0, disabled: state.busy.is_some() }, theme, |value| Msg.SetPresetDpi(index, value))
+                            let r = preset.rgb[0].to_f32()
+                            let g = preset.rgb[1].to_f32()
+                            let b = preset.rgb[2].to_f32()
+                            v.row("rgb-swatch-row-${index}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+                                let rgb32 = (preset.rgb[0].to_u32() * 65536u32) + (preset.rgb[1].to_u32() * 256u32) + preset.rgb[2].to_u32()
+                                let sw_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(rgb32, 1.0)), radius: 4.0 })
+                                v.rect("swatch-${index}", ui.Box { style: sw_st, w: .Fixed { pt: 64.0 }, h: .Fixed { pt: 22.0 } })
+                                app_text(mut v, 12.0, ui.FACE_MEDIUM, palette.text_secondary.color(), "RGB ${preset.rgb[0]}, ${preset.rgb[1]}, ${preset.rgb[2]}", "rgb-text-${index}")
+                            })
+                            ui.kit.slider(mut v, "r-${index}", "Red", r, ui.kit.SliderSpec { min: 0.0, max: 255.0, step: 1.0, width: 340.0, disabled: state.busy.is_some() }, theme, |value| Msg.SetPresetR(index, value))
+                            ui.kit.slider(mut v, "g-${index}", "Green", g, ui.kit.SliderSpec { min: 0.0, max: 255.0, step: 1.0, width: 340.0, disabled: state.busy.is_some() }, theme, |value| Msg.SetPresetG(index, value))
+                            ui.kit.slider(mut v, "b-${index}", "Blue", b, ui.kit.SliderSpec { min: 0.0, max: 255.0, step: 1.0, width: 340.0, disabled: state.busy.is_some() }, theme, |value| Msg.SetPresetB(index, value))
+                        })
+                    }
+                    .Err(_) => {
+                        ui.kit.callout(mut v, "preset-err-${index}", .Warn, "Preset unavailable", "This DPI stage could not be decoded.", theme)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn app_page_performance(state: AppState, mut v: ui.View<Msg>) {
+    let palette = palette_for(state.theme_mode, state.system_dark)
+    let dark = app_is_dark(state)
+    let theme = kit_mode(dark)
+    app_heading(mut v, "perf-title", Page.Performance.title(), Page.Performance.subtitle(), dark)
+    let draft: Option<Draft> = match state.draft {
+        .Some(d) => .Some(d.clone())
+        .None => .None
+    }
+    match draft {
+        .None => ui.kit.callout(mut v, "perf-empty", .Info, "No mouse state is loaded", "Read the mouse first.", theme)
+        .Some(d) => {
+            ui.kit.card_titled(mut v, "perf-polling", "Polling rate", "USB report interval", .Default, theme, |mut v| {
+                let polling_choice = match d.polling() {
+                    .Some(rate) => rate.code().to_u64()
+                    .None => 99u64
+                }
+                if polling_choice == 99u64 {
+                    app_text(mut v, 12.0, ui.FACE_MEDIUM, palette.warning.color(), "Polling rate could not be decoded from the current settings.", "polling-unknown")
+                }
+                ui.kit.segments(mut v, "polling-seg", ["125 Hz", "250 Hz", "500 Hz", "1000 Hz"], polling_choice, 380.0, theme, |i| Msg.SetPolling(i))
+            })
+            ui.kit.card_titled(mut v, "perf-debounce", "Debounce time", "Minimum contact time for clicks", .Default, theme, |mut v| {
+                let debounce_choice = match d.debounce() {
+                    .Some(debounce) => debounce.code().to_u64()
+                    .None => 99u64
+                }
+                if debounce_choice == 99u64 {
+                    app_text(mut v, 12.0, ui.FACE_MEDIUM, palette.warning.color(), "Debounce time could not be decoded from the current settings.", "debounce-unknown")
+                }
+                ui.kit.segments(mut v, "debounce-seg", ["6 ms", "8 ms", "12 ms"], debounce_choice, 260.0, theme, |i| Msg.SetDebounce(i))
+            })
+            ui.kit.card_titled(mut v, "perf-sleep", "Sleep timers", "Automatic sleep after inactivity", .Default, theme, |mut v| {
+                for fi in 0..m725.protocol.SLEEP_FIELDS.len() {
+                    let field = m725.protocol.SLEEP_FIELDS[fi]
+                    let raw = d.sleep_minutes(field)
+                    let selected_text = sleep_selected_text(field, raw)
+                    v.row("sleep-row-${fi}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                        app_text(mut v, 13.0, ui.FACE_MEDIUM, palette.text.color(), "${field.label()}: ${selected_text}", "sleep-label-${fi}")
+                        v.spacer("sleep-grow-${fi}", .Fill, .Fixed { pt: 0.0 })
+                        let label = if state.sleep_open == .Some(fi) { "Close" } else { "Change" }
+                        ui.kit.button(mut v, "sleep-toggle-${fi}", label, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: state.busy.is_some() }, theme, Msg.ToggleSleepMenu(fi))
+                    })
+                    if state.sleep_open == .Some(fi) {
+                        let options = m725.protocol.sleep_options(field)
+                        v.col("sleep-options-${fi}", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                            for oi in 0..options.len() {
+                                let option = options[oi]
+                                let opt_label = sleep_option_text(option)
+                                ui.kit.button(mut v, "sleep-opt-${fi}-${oi}", opt_label, ui.kit.ButtonStyle { kind: .Ghost, fill: true, disabled: state.busy.is_some() }, theme, Msg.PickSleep(fi, oi))
+                            }
+                        })
+                    }
+                }
+            })
+        }
+    }
+}
+
+priv fn app_button_record_name(record: u64) -> str {
+    if record < OVERVIEW_PRIMARY_NAMES.len() {
+        OVERVIEW_PRIMARY_NAMES[record].clone()
+    } else {
+        "Button ${record + 1u64}"
+    }
+}
+
+priv fn app_page_buttons(state: AppState, mut v: ui.View<Msg>) {
+    let palette = palette_for(state.theme_mode, state.system_dark)
+    let dark = app_is_dark(state)
+    let theme = kit_mode(dark)
+    app_heading(mut v, "buttons-title", Page.Buttons.title(), Page.Buttons.subtitle(), dark)
+    let draft: Option<Draft> = match state.draft {
+        .Some(d) => .Some(d.clone())
+        .None => .None
+    }
+    match draft {
+        .None => ui.kit.callout(mut v, "buttons-empty", .Info, "No mouse state is loaded", "Read the mouse first.", theme)
+        .Some(d) => {
+            let keymap = d.keymap()
+            let previous = d.previous_keymap()
+            let records = button_records(keymap, previous)
+            ui.kit.card_titled(mut v, "buttons-list", "Button assignments", "Change a record to pick a fixed action, fire keys, keyboard output or a macro", .Default, theme, |mut v| {
+                for ri in 0..records.len() {
+                    let record = records[ri]
+                    let code = keymap.code(record) catch {
+                        m725.protocol.KeyMapError.InvalidRecordIndex(i) => 0u32
+                        m725.protocol.KeyMapError.CodeOutOfRange(c) => 0u32
+                    }
+                    let action_label = code_display_with_library(code, state.macros)
+                    let name = app_button_record_name(record)
+                    v.row("record-row-${record}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                        app_text(mut v, 13.0, ui.FACE_SEMIBOLD, palette.text.color(), "${name}", "record-name-${record}")
+                        app_text(mut v, 12.5, ui.FACE_REGULAR, palette.text_secondary.color(), action_label, "record-action-${record}")
+                        v.spacer("record-grow-${record}", .Fill, .Fixed { pt: 0.0 })
+                        ui.kit.button(mut v, "record-change-${record}", "Change", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: state.busy.is_some() }, theme, Msg.OpenButtonAction(record))
+                    })
+                }
+            })
+        }
+    }
+}
+
+priv fn app_release_index(release: m725.protocol.MacroRelease) -> u64 {
+    match release {
+        .Regular => 0u64
+        .ReleaseStop => 1u64
+        .PressDown => 2u64
+        .ReleaseImmediately => 3u64
+        .Repeat(_) => 4u64
+    }
+}
+
+priv fn app_page_macros(state: AppState, mut v: ui.View<Msg>) {
+    let palette = palette_for(state.theme_mode, state.system_dark)
+    let dark = app_is_dark(state)
+    let theme = kit_mode(dark)
+    app_heading(mut v, "macros-title", Page.Macros.title(), Page.Macros.subtitle(), dark)
+    match state.macros_error {
+        .Some(message) => ui.kit.callout(mut v, "macros-error", .Danger, "Macro library", message, theme)
+        .None => {}
+    }
+    ui.kit.card_titled(mut v, "macro-library", "Macro library", "${state.macros.len()} of ${MACRO_MAX_COUNT} slots used", .Default, theme, |mut v| {
+        if state.macros.len() == 0 {
+            app_text(mut v, 12.5, ui.FACE_REGULAR, palette.text_secondary.color(), "No macros yet. Create one, then record keys or add steps.", "macro-library-empty")
+        }
+        for i in 0..state.macros.len() {
+            let entry = state.macros[i].clone()
+            let step_label = app_macro_steps_label(entry)
+            let selected = state.selected_macro == .Some(i) && !state.editor_new
+            let kind: ui.kit.ButtonKind = if selected { .Primary } else { .Secondary }
+            v.row("macro-item-${i}", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                ui.kit.button(mut v, "macro-select-${i}", "${entry.name} (${step_label})", ui.kit.ButtonStyle { kind, fill: true, disabled: state.busy.is_some() }, theme, Msg.MacroSelect(i))
+                ui.kit.button(mut v, "macro-export-${i}", "Export", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, disabled: state.macros_error.is_some() }, theme, Msg.ExportMacroOpen(i))
+                ui.kit.button(mut v, "macro-delete-${i}", "Delete", ui.kit.ButtonStyle { kind: .Danger, size: .Sm, disabled: state.macros_error.is_some() }, theme, Msg.DeleteMacroOpen(i))
+            })
+        }
+        v.row("macro-library-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            ui.kit.button(mut v, "macro-new", "New macro", ui.kit.ButtonStyle { kind: .Secondary, disabled: state.busy.is_some() || state.macros_error.is_some() }, theme, Msg.MacroNew)
+            ui.kit.button(mut v, "macro-import", "Import .mac", ui.kit.ButtonStyle { kind: .Secondary, disabled: state.busy.is_some() || state.macros_error.is_some() }, theme, Msg.ImportMacroOpen)
+        })
+    })
+    if state.editor_new || state.selected_macro.is_some() {
+        app_macro_editor(state, mut v)
+    }
+}
+
+priv fn app_macro_editor(state: AppState, mut v: ui.View<Msg>) {
+    let palette = palette_for(state.theme_mode, state.system_dark)
+    let dark = app_is_dark(state)
+    let theme = kit_mode(dark)
+    let title = if state.editor_new { "New macro" } else { "Edit macro" }
+    ui.kit.card_titled(mut v, "macro-editor", title, "Name the macro, then add steps or record input", .Elevated, theme, |mut v| {
+        let field_st = v.style(ui.Style {
+            pad: ui.Insets.xy(8.0, 6.0)
+            radius: 6.0
+            bg: .Some(palette.bg.color())
+            color: .Some(palette.text.color())
+            border_w: 1.0
+            border: .Some(palette.border.color())
+        })
+        v.field("macro-name", "Macro name", state.editor_name, ui.FieldSpec { style: field_st }, { move s => Msg.SetMacroName(s) })
+        app_text(mut v, 12.0, ui.FACE_MEDIUM, palette.text_secondary.color(), "Release behaviour", "macro-release-label")
+        ui.kit.segments(mut v, "macro-release", ["Regular", "Release stop", "Press down", "Release immediately", "Repeat"], app_release_index(state.macro_release), 520.0, theme, |i| Msg.SetMacroRelease(i))
+        let groups = macro_key_choice_groups()
+        let group_count = groups.len()
+        let group_index = if state.macro_key_group < group_count { state.macro_key_group } else { 0u64 }
+        let group_title = groups[group_index].0.clone()
+        v.row("macro-key-group-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            app_text(mut v, 12.5, ui.FACE_MEDIUM, palette.text.color(), "Add step from: ${group_title}", "macro-key-group-title")
+            v.spacer("macro-group-grow", .Fill, .Fixed { pt: 0.0 })
+            let prev = if group_index == 0u64 { group_count - 1u64 } else { group_index - 1u64 }
+            let next = if group_index + 1u64 >= group_count { 0u64 } else { group_index + 1u64 }
+            ui.kit.button(mut v, "macro-group-prev", "Previous", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, Msg.SetMacroGroup(prev))
+            ui.kit.button(mut v, "macro-group-next", "Next", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, Msg.SetMacroGroup(next))
+        })
+        let items = groups[group_index].1
+        let row_count = (items.len() + 4u64) / 5u64
+        for row_i in 0..row_count {
+            v.row("macro-keys-${row_i}", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+                for offset in 0..5u64 {
+                    let idx = row_i * 5u64 + offset
+                    if idx < items.len() {
+                        let item = items[idx]
+                        ui.kit.button(mut v, "macro-key-${idx}", item.2, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: state.busy.is_some() }, theme, Msg.MacroAddKey(item.0, item.1))
+                    }
+                }
+            })
+        }
+    })
+    ui.kit.card_titled(mut v, "macro-steps", "Steps", "${state.editor_events.len()} step(s) in this macro", .Default, theme, |mut v| {
+        if state.editor_events.len() == 0 {
+            app_text(mut v, 12.5, ui.FACE_REGULAR, palette.text_secondary.color(), "No steps yet. Use Add step or Record.", "macro-steps-empty")
+        }
+        for i in 0..state.editor_events.len() {
+            let event = state.editor_events[i]
+            let event_label = macro_editor_event_label(event)
+            let direction = if event.down { "Down" } else { "Up" }
+            v.row("macro-step-${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                app_text(mut v, 12.5, ui.FACE_MEDIUM, palette.text.color(), "${i + 1u64}. ${event_label}", "macro-step-label-${i}")
+                app_text(mut v, 12.0, ui.FACE_REGULAR, palette.text_secondary.color(), "${direction}  \u{00B7}  ${event.delay_ms} ms", "macro-step-meta-${i}")
+                v.spacer("macro-step-grow-${i}", .Fill, .Fixed { pt: 0.0 })
+                ui.kit.button(mut v, "macro-step-del-${i}", "Delete", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, disabled: state.busy.is_some() }, theme, Msg.MacroDeleteRow(i))
+            })
+        }
+        v.row("macro-editor-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            ui.kit.button(mut v, "macro-save", "Save macro", ui.kit.ButtonStyle { kind: .Primary, disabled: state.busy.is_some() }, theme, Msg.MacroSave)
+            ui.kit.button(mut v, "macro-revert", "Revert", ui.kit.ButtonStyle { kind: .Ghost, disabled: state.busy.is_some() }, theme, Msg.MacroRevert)
+            ui.kit.button(mut v, "macro-record", "Record input", ui.kit.ButtonStyle { kind: .Secondary, disabled: state.busy.is_some() }, theme, Msg.StartRecord)
+        })
+    })
+}
+
+priv fn app_page_backups(state: AppState, mut v: ui.View<Msg>) {
+    let palette = palette_for(state.theme_mode, state.system_dark)
+    let dark = app_is_dark(state)
+    let theme = kit_mode(dark)
+    app_heading(mut v, "backups-title", Page.Backups.title(), Page.Backups.subtitle(), dark)
+    let busy = state.busy.is_some()
+    let has_snapshot = state.snapshot.is_some()
+    let pending = app_has_pending(state)
+    match state.backups_error {
+        .Some(message) => ui.kit.callout(mut v, "backups-error", .Danger, "Backups", message, theme)
+        .None => {}
+    }
+    ui.kit.card_titled(mut v, "backups-card", "Backups", "Device snapshots saved as plain-text backup files", .Default, theme, |mut v| {
+        ui.kit.button(mut v, "backup-save", "Save backup now", ui.kit.ButtonStyle { kind: .Primary, disabled: busy || !has_snapshot }, theme, Msg.SaveBackup)
+        if state.backups.len() == 0 {
+            app_text(mut v, 12.5, ui.FACE_REGULAR, palette.text_secondary.color(), "No backups yet.", "backups-empty")
+        }
+        for i in 0..state.backups.len() {
+            let entry = state.backups[i].clone()
+            v.col("backup-${i}", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                app_text(mut v, 13.0, ui.FACE_SEMIBOLD, palette.text.color(), entry.file_name, "backup-name-${i}")
+                app_text(mut v, 12.0, ui.FACE_REGULAR, palette.text_secondary.color(), entry.summary, "backup-summary-${i}")
+                v.row("backup-actions-${i}", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                    ui.kit.button(mut v, "backup-restore-${i}", "Restore", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: busy || !entry.readable }, theme, Msg.RestoreBackup(i))
+                    ui.kit.button(mut v, "backup-delete-${i}", "Delete", ui.kit.ButtonStyle { kind: .Danger, size: .Sm, disabled: busy }, theme, Msg.DeleteBackup(i))
+                })
+            })
+        }
+    })
+    match state.profiles_error {
+        .Some(message) => ui.kit.callout(mut v, "profiles-error", .Danger, "Profiles", message, theme)
+        .None => {}
+    }
+    ui.kit.card_titled(mut v, "profiles-card", "Profiles", "Named configurations you can restore, copy, export or import", .Default, theme, |mut v| {
+        v.row("profile-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            ui.kit.button(mut v, "profile-save", "Save profile", ui.kit.ButtonStyle { kind: .Primary, disabled: !can_save_profile(has_snapshot, busy, pending) }, theme, Msg.SaveProfileOpen)
+            ui.kit.button(mut v, "profile-import", "Import profile", ui.kit.ButtonStyle { kind: .Secondary, disabled: busy }, theme, Msg.ImportProfileOpen)
+        })
+        if state.profiles.len() == 0 {
+            app_text(mut v, 12.5, ui.FACE_REGULAR, palette.text_secondary.color(), "No saved profiles yet.", "profiles-empty")
+        }
+        for i in 0..state.profiles.len() {
+            let entry = state.profiles[i].clone()
+            let selected = match state.selected_profile {
+                .Some(name) => name == entry.name
+                .None => false
+            }
+            let title = if selected { "${entry.name}  (active)" } else { entry.name.clone() }
+            ui.kit.card_titled(mut v, "profile-${i}", title, entry.summary, .Subtle, theme, |mut v| {
+                v.row("profile-buttons-${i}", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }, |mut v| {
+                    ui.kit.button(mut v, "profile-restore-${i}", "Restore", ui.kit.ButtonStyle { kind: .Primary, size: .Sm, disabled: busy || !entry.readable }, theme, Msg.RestoreProfile(i))
+                    ui.kit.button(mut v, "profile-rename-${i}", "Rename", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: busy }, theme, Msg.RenameProfileOpen(i))
+                    ui.kit.button(mut v, "profile-copy-${i}", "Copy", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: busy }, theme, Msg.CopyProfileOpen(i))
+                    ui.kit.button(mut v, "profile-reset-${i}", "Reset", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, disabled: busy }, theme, Msg.ResetProfileOpen(i))
+                    ui.kit.button(mut v, "profile-export-${i}", "Export", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, disabled: busy || !entry.readable }, theme, Msg.ExportProfileOpen(i))
+                    ui.kit.button(mut v, "profile-delete-${i}", "Delete", ui.kit.ButtonStyle { kind: .Danger, size: .Sm, disabled: busy }, theme, Msg.DeleteProfileOpen(i))
+                })
+            })
+        }
+    })
+}
+
+priv fn app_page_about(state: AppState, mut v: ui.View<Msg>) {
+    let palette = palette_for(state.theme_mode, state.system_dark)
+    let dark = app_is_dark(state)
+    let theme = kit_mode(dark)
+    app_heading(mut v, "about-title", Page.About.title(), Page.About.subtitle(), dark)
+    ui.kit.card_titled(mut v, "about-app", "M725 Control", "Version 0.1.0", .Default, theme, |mut v| {
+        app_text(mut v, 13.0, ui.FACE_MEDIUM, palette.text.color(), "Native desktop configuration tool for the Redragon M725-LIT gaming mouse.", "about-desc")
+        app_text(mut v, 12.0, ui.FACE_REGULAR, palette.text_secondary.color(), "Built in Blood with the native ui toolkit.", "about-tech")
+    })
+    ui.kit.card_titled(mut v, "about-connection", "Connection", "", .Default, theme, |mut v| {
+        let mode = if state.demo_mode {
+            "Demo mode: an in-memory mouse is used so every page can be explored without hardware."
+        } else {
+            "Hardware mode: changes are written over USB HID and read back for verification."
+        }
+        app_text(mut v, 12.5, ui.FACE_REGULAR, palette.text.color(), mode, "about-mode")
+        app_text(mut v, 12.0, ui.FACE_REGULAR, palette.text_secondary.color(), "Status: ${connected_pill_text(state.link)}  \u{00B7}  ${app_battery_text(state)}", "about-status")
+    })
+    ui.kit.card_titled(mut v, "about-library", "Local data", "", .Default, theme, |mut v| {
+        app_text(mut v, 12.5, ui.FACE_REGULAR, palette.text.color(), "Macros: ${state.macros.len()}  \u{00B7}  Backups: ${state.backups.len()}  \u{00B7}  Profiles: ${state.profiles.len()}", "about-data")
+        ui.kit.button(mut v, "about-open-mouse", "Open system mouse settings", ui.kit.ButtonStyle { kind: .Secondary, disabled: state.busy.is_some() }, theme, Msg.OpenMouseProperties)
+    })
+}
+
+priv fn app_modal_panel(state: AppState, mut v: ui.View<Msg>) {
+    let theme = kit_mode(app_is_dark(state))
+    match state.modal {
+        .Some(modal) => {
+            ui.kit.card_titled(mut v, "modal", "Dialog", "Complete or cancel this action below", .Elevated, theme, |mut v| {
+                app_modal_body(state, modal, mut v)
+            })
+            match state.modal_error {
+                .Some(message) => ui.kit.callout(mut v, "modal-error", .Danger, "Action failed", message, theme)
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn app_modal_field(mut v: ui.View<Msg>, key: str, label: str, value: str, palette: Palette, send: |move str| -> Msg) {
+    let field_st = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 6.0)
+        radius: 6.0
+        bg: .Some(palette.bg.color())
+        color: .Some(palette.text.color())
+        border_w: 1.0
+        border: .Some(palette.border.color())
+    })
+    v.field(key, label, value, ui.FieldSpec { style: field_st }, send)
+}
+
+priv fn app_modal_buttons(mut v: ui.View<Msg>, theme: ui.tokens.Theme, confirm_label: str, kind: ui.kit.ButtonKind, disabled: bool) {
+    v.row("modal-buttons", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+        ui.kit.button(mut v, "modal-confirm", confirm_label, ui.kit.ButtonStyle { kind, disabled }, theme, Msg.ConfirmModal)
+        ui.kit.button(mut v, "modal-cancel", "Cancel", ui.kit.ButtonStyle { kind: .Ghost, disabled: false }, theme, Msg.CloseModal)
+    })
+}
+
+priv fn app_modal_note(mut v: ui.View<Msg>, palette: Palette, key: str, text: str) {
+    app_text(mut v, 12.5, ui.FACE_REGULAR, palette.text_secondary.color(), text, key)
+}
+
+priv fn app_modal_body(state: AppState, modal: AppModal, mut v: ui.View<Msg>) {
+    let palette = palette_for(state.theme_mode, state.system_dark)
+    let dark = app_is_dark(state)
+    let theme = kit_mode(dark)
+    match modal {
+        .ConfirmDiscardAndRead => {
+            app_text(mut v, 14.0, ui.FACE_SEMIBOLD, palette.text.color(), "Discard unsaved changes?", "modal-title")
+            app_modal_note(mut v, palette, "modal-note", "Reading from the mouse replaces the current draft. Any staged edits will be lost.")
+            app_modal_buttons(mut v, theme, "Discard and read", .Primary, state.busy.is_some())
+        }
+        .ConfirmRestore { path, label, profile } => {
+            app_text(mut v, 14.0, ui.FACE_SEMIBOLD, palette.text.color(), "Restore ${label}?", "modal-title")
+            match profile {
+                .Some(name) => app_modal_note(mut v, palette, "modal-note", "This loads saved profile ${name} into the current draft. Review the changes before applying them to the mouse.")
+                .None => app_modal_note(mut v, palette, "modal-note", "This loads the saved backup into the current draft. Review the changes before applying them to the mouse.")
+            }
+            app_modal_note(mut v, palette, "modal-path", path)
+            app_modal_buttons(mut v, theme, "Restore", .Primary, state.busy.is_some())
+        }
+        .ConfirmResetProfile { name, .. } => {
+            app_text(mut v, 14.0, ui.FACE_SEMIBOLD, palette.text.color(), "Reset ${name} to defaults?", "modal-title")
+            app_modal_note(mut v, palette, "modal-note", "The saved profile will be replaced with the factory defaults. This cannot be undone.")
+            app_modal_buttons(mut v, theme, "Reset profile", .Danger, state.busy.is_some())
+        }
+        .ConfirmDeleteProfile { name, .. } => {
+            app_text(mut v, 14.0, ui.FACE_SEMIBOLD, palette.text.color(), "Delete profile ${name}?", "modal-title")
+            app_modal_note(mut v, palette, "modal-note", "The profile file will be removed from disk. This cannot be undone.")
+            app_modal_buttons(mut v, theme, "Delete profile", .Danger, state.busy.is_some())
+        }
+        .ConfirmDeleteBackup { file_name, .. } => {
+            app_text(mut v, 14.0, ui.FACE_SEMIBOLD, palette.text.color(), "Delete backup ${file_name}?", "modal-title")
+            app_modal_note(mut v, palette, "modal-note", "The backup file will be removed from disk. This cannot be undone.")
+            app_modal_buttons(mut v, theme, "Delete backup", .Danger, state.busy.is_some())
+        }
+        .ConfirmDeleteMacro { index } => {
+            let label = match index < state.macros.len() {
+                true => state.macros[index].name.clone()
+                false => "this macro"
+            }
+            app_text(mut v, 14.0, ui.FACE_SEMIBOLD, palette.text.color(), "Delete macro ${label}?", "modal-title")
+            app_modal_note(mut v, palette, "modal-note", "The macro will be removed from the library and saved. Any button assignment that used it will be cleared.")
+            app_modal_buttons(mut v, theme, "Delete macro", .Danger, state.busy.is_some())
+        }
+        .SaveProfile => {
+            app_text(mut v, 14.0, ui.FACE_SEMIBOLD, palette.text.color(), "Save profile", "modal-title")
+            app_modal_note(mut v, palette, "modal-note", "Saves the loaded mouse snapshot as a reusable named profile.")
+            app_modal_field(mut v, "profile-name", "Profile name", state.profile_name, palette, { move s => Msg.SetProfileName(s) })
+            let empty = std.text.trim(state.profile_name).len() == 0
+            app_modal_buttons(mut v, theme, "Save profile", .Primary, state.busy.is_some() || empty)
+        }
+        .RenameProfile { name, .. } => {
+            app_text(mut v, 14.0, ui.FACE_SEMIBOLD, palette.text.color(), "Rename profile ${name}", "modal-title")
+            app_modal_field(mut v, "profile-name", "New name", state.profile_name, palette, { move s => Msg.SetProfileName(s) })
+            let empty = std.text.trim(state.profile_name).len() == 0
+            app_modal_buttons(mut v, theme, "Rename", .Primary, state.busy.is_some() || empty)
+        }
+        .CopyProfile { name, .. } => {
+            app_text(mut v, 14.0, ui.FACE_SEMIBOLD, palette.text.color(), "Copy profile ${name}", "modal-title")
+            app_modal_field(mut v, "profile-name", "Name for the copy", state.profile_name, palette, { move s => Msg.SetProfileName(s) })
+            let empty = std.text.trim(state.profile_name).len() == 0
+            app_modal_buttons(mut v, theme, "Copy profile", .Primary, state.busy.is_some() || empty)
+        }
+        .ExportProfile { name, .. } => {
+            app_text(mut v, 14.0, ui.FACE_SEMIBOLD, palette.text.color(), "Export profile ${name}", "modal-title")
+            app_modal_field(mut v, "export-path", "Export file path", state.export_path, palette, { move s => Msg.SetExportPath(s) })
+            let empty = std.text.trim(state.export_path).len() == 0
+            app_modal_buttons(mut v, theme, "Export", .Primary, state.busy.is_some() || empty)
+        }
+        .ImportProfile => {
+            app_text(mut v, 14.0, ui.FACE_SEMIBOLD, palette.text.color(), "Import profile", "modal-title")
+            app_modal_note(mut v, palette, "modal-note", "Reads an exported profile file into the profiles folder.")
+            app_modal_field(mut v, "import-path", "Profile file path", state.import_path, palette, { move s => Msg.SetImportPath(s) })
+            app_modal_field(mut v, "import-name", "Save as name (optional)", state.import_name, palette, { move s => Msg.SetImportName(s) })
+            let empty = std.text.trim(state.import_path).len() == 0
+            app_modal_buttons(mut v, theme, "Import", .Primary, state.busy.is_some() || empty)
+        }
+        .ExportMacro { index } => {
+            let label = match index < state.macros.len() {
+                true => state.macros[index].name.clone()
+                false => "macro"
+            }
+            app_text(mut v, 14.0, ui.FACE_SEMIBOLD, palette.text.color(), "Export macro ${label}", "modal-title")
+            app_modal_field(mut v, "export-path", "Export file path", state.export_path, palette, { move s => Msg.SetExportPath(s) })
+            let empty = std.text.trim(state.export_path).len() == 0
+            app_modal_buttons(mut v, theme, "Export", .Primary, state.busy.is_some() || empty)
+        }
+        .ImportMacro => {
+            app_text(mut v, 14.0, ui.FACE_SEMIBOLD, palette.text.color(), "Import macro", "modal-title")
+            app_modal_note(mut v, palette, "modal-note", "Reads a .mac macro file into the library. The imported macro is added as a new entry.")
+            app_modal_field(mut v, "import-path", "Macro file path", state.import_path, palette, { move s => Msg.SetImportPath(s) })
+            let empty = std.text.trim(state.import_path).len() == 0
+            app_modal_buttons(mut v, theme, "Import", .Primary, state.busy.is_some() || empty)
+        }
+        .ButtonAction { record } => app_button_action_modal(state, record, mut v)
+        .Recorder => app_recorder_modal(state, mut v)
+    }
+}
+
+priv fn app_record_current_code(state: AppState, record: u64) -> u32 {
+    match state.draft {
+        .Some(d) => d.keymap().code(record) catch {
+                        m725.protocol.KeyMapError.InvalidRecordIndex(i) => 0u32
+                        m725.protocol.KeyMapError.CodeOutOfRange(c) => 0u32
+                    }
+        .None => 0u32
+    }
+}
+
+priv fn app_button_action_modal(state: AppState, record: u64, mut v: ui.View<Msg>) {
+    let palette = palette_for(state.theme_mode, state.system_dark)
+    let dark = app_is_dark(state)
+    let theme = kit_mode(dark)
+    let current_code = app_record_current_code(state, record)
+    let current_label = action_selected_label_with_library(current_code, state.macros)
+    app_text(mut v, 14.0, ui.FACE_SEMIBOLD, palette.text.color(), "Change ${app_button_record_name(record)}", "modal-title")
+    app_text(mut v, 12.5, ui.FACE_REGULAR, palette.text_secondary.color(), "Current assignment: ${current_label}", "modal-current")
+    let groups = action_groups_with_library(state.macros)
+    if groups.len() == 0 {
+        app_modal_note(mut v, palette, "modal-note", "No actions are available.")
+        return
+    }
+    let group = if state.action_group < groups.len() { state.action_group } else { 0u64 }
+    let group_labels: Vec<str> = []
+    for i in 0..groups.len() {
+        group_labels.push(groups[i].0.clone())
+    }
+    ui.kit.segments(mut v, "action-groups", group_labels, group, 640.0, theme, |i| Msg.PickActionGroup(i))
+    let choices = groups[group].1
+    let row_count = (choices.len() + 2u64) / 3u64
+    for row_i in 0..row_count {
+        v.row("action-row-${row_i}", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+            for offset in 0..3u64 {
+                let idx = row_i * 3u64 + offset
+                if idx < choices.len() {
+                    let choice = choices[idx].clone()
+                    let label = action_choice_label(choice, state.macros)
+                    let selected = action_choice_is_selected_for_code(choice, current_code, state.macros)
+                    let kind: ui.kit.ButtonKind = if selected { .Primary } else { .Secondary }
+                    ui.kit.button(mut v, "action-choice-${idx}", label, ui.kit.ButtonStyle { kind, size: .Sm, disabled: state.busy.is_some() }, theme, Msg.PickAction(group, idx))
+                }
+            }
+        })
+    }
+    v.row("action-done-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+        ui.kit.button(mut v, "action-done", "Done", ui.kit.ButtonStyle { kind: .Ghost, disabled: false }, theme, Msg.CloseModal)
+    })
+}
+
+priv fn app_recorder_modal(state: AppState, mut v: ui.View<Msg>) {
+    let palette = palette_for(state.theme_mode, state.system_dark)
+    let dark = app_is_dark(state)
+    let theme = kit_mode(dark)
+    app_text(mut v, 14.0, ui.FACE_SEMIBOLD, palette.text.color(), "Record macro input", "modal-title")
+    match state.recorder {
+        .Some(rec) => {
+            if rec.cap_reached {
+                ui.kit.callout(mut v, "recorder-cap", .Warn, "Recording stopped", "The macro payload is full; no more events can be recorded.", theme)
+            }
+            match rec.ignored_hint {
+                .Some(hint) => app_modal_note(mut v, palette, "recorder-hint", hint)
+                .None => {}
+            }
+            app_text(mut v, 12.5, ui.FACE_MEDIUM, palette.text.color(), "Recorded events: ${rec.events.len()}", "recorder-count")
+            if rec.events.len() == 0 {
+                app_modal_note(mut v, palette, "recorder-empty", "Press a key or mouse button below to add a step.")
+            }
+            for i in 0..rec.events.len() {
+                let event = rec.events[i]
+                let event_label = macro_editor_event_label(event)
+                let direction = if event.down { "Down" } else { "Up" }
+                app_text(mut v, 12.0, ui.FACE_REGULAR, palette.text_secondary.color(), "${i + 1u64}. ${event_label}  \u{00B7}  ${direction}  \u{00B7}  ${event.delay_ms} ms", "recorder-event-${i}")
+            }
+        }
+        .None => app_modal_note(mut v, palette, "recorder-none", "The recorder is not active.")
+    }
+    v.row("recorder-controls", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+        ui.kit.button(mut v, "recorder-stop", "Stop recording", ui.kit.ButtonStyle { kind: .Primary, disabled: state.busy.is_some() }, theme, Msg.RecordStop)
+    })
+    let groups = macro_key_choice_groups()
+    for g in 0..groups.len() {
+        let group_title = groups[g].0.clone()
+        let items = groups[g].1
+        app_text(mut v, 12.0, ui.FACE_MEDIUM, palette.text_secondary.color(), group_title, "recorder-group-${g}")
+        let row_count = (items.len() + 4u64) / 5u64
+        for row_i in 0..row_count {
+            v.row("recorder-keys-${g}-${row_i}", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }, |mut v| {
+                for offset in 0..5u64 {
+                    let idx = row_i * 5u64 + offset
+                    if idx < items.len() {
+                        let item = items[idx]
+                        ui.kit.button(mut v, "rec-key-${g}-${idx}", item.2, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: state.busy.is_some() }, theme, Msg.RecordKey(item.0, item.1))
+                    }
+                }
+            })
+        }
+    }
+}
+
+priv fn app_macro_steps_label(macro_: m725.protocol.Macro) -> str {
+    "${macro_.events.len()} steps"
+}
+
+// MARK_VIEW_13

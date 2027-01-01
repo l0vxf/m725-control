@@ -1,0 +1,55 @@
+namespace m725.gui
+
+// Developer-only in-memory device source (`M725_GUI_DEMO=1`).
+//
+// Used for screenshots, visual checks, and trying the edit/apply flow without
+// touching real hardware. It reproduces the captured baseline and the real
+// mouse's stale key-map read-back (`op07` keeps returning the old block after
+// an `op09` write).
+
+/// Captured live baseline (captures/live-backup-2026-12-25.txt).
+pub const DEMO_BASELINE_SETTINGS: str = "00010402000100ff000000020200010007079001ff000001000e0e20030000ff01001f1f400600ff0001002f2f800c00ffff010050500019ff00ff000003030000000000000003030000000000030a030a0100000000"
+
+pub const DEMO_MISSING_MESSAGE: str = "no Redragon M725-LIT config collection found: plug in the 2.4 GHz receiver (PID 0x226F) or the USB cable (PID 0x226E), and close the original Redragon app if it is holding the device"
+
+pub fn demo_baseline_snapshot() -> m725.device.Snapshot {
+    m725.device.Snapshot {
+        settings: m725.protocol.SettingsBlock.from_bytes(m725.cli.fx_block86(DEMO_BASELINE_SETTINGS))
+        keymap: m725.cli.fx_keymap_read()
+        descriptor: m725.protocol.DescriptorBlock.from_bytes(m725.cli.fx_descriptor())
+    }
+}
+
+/// In-memory wired mouse that persists writes across "reconnects".
+pub struct DemoSource {
+    pub device: MemoryDevice
+}
+
+pub fn DemoSource.new() -> DemoSource {
+    let device = MemoryDevice.new(demo_baseline_snapshot())
+    device.stale_keymap_readback = true
+    device.battery = m725.protocol.BatteryReading { percent: 97u8, power: .NotCharging }
+    DemoSource { device }
+}
+
+/// A source that fails to connect, for exercising the disconnected state.
+pub fn DemoSource.missing() -> DemoSource {
+    let source = DemoSource.new()
+    source.device.fail_connect = .Some(DEMO_MISSING_MESSAGE.clone())
+    source
+}
+
+/// Move the demo's in-memory device into a worker state.
+pub fn DemoSource.into_state(move s: DemoSource) -> DeviceState {
+    .Memory(s.device)
+}
+
+/// Convenience constructor for the connected demo state.
+pub fn demo_state() -> DeviceState {
+    DemoSource.new().into_state()
+}
+
+/// Convenience constructor for the missing-device demo state.
+pub fn demo_missing_state() -> DeviceState {
+    DemoSource.missing().into_state()
+}

@@ -1,0 +1,584 @@
+namespace m725.protocol
+
+// JSON file formats for macros: M725 Control's local library
+// (m725-control-macros, version 1) and the original app's single-macro .mac layout.
+
+pub const MACRO_LIBRARY_FORMAT: str = "m725-control-macros"
+pub const MACRO_LIBRARY_VERSION: u32 = 1
+pub const MAC_FILE_VERSION: u32 = 64
+
+@derive(Eq)
+pub enum Json {
+    Null
+    Bool(bool)
+    Number(str)
+    Str(str)
+    Array(Vec<Json>)
+    Object(Vec<(str, Json)>)
+}
+
+pub struct Parser {
+    chars: Vec<u32>
+    pos: u64
+}
+
+priv fn fail_at(msg: str, pos: u64) -> str {
+    "${msg} at character ${pos + 1}"
+}
+
+pub fn Parser.new(src: str) -> Parser {
+    let chars: Vec<u32> = []
+    let first = true
+    for c: u32 in src.chars() {
+        if first && c == 0xFEFF {
+            first = false
+        } else {
+            first = false
+            chars.push(c)
+        }
+    }
+    Parser { chars, pos: 0 }
+}
+
+priv fn Parser.peek(p: Parser) -> Option<u32> {
+    if p.pos < p.chars.len() {
+        .Some(p.chars[p.pos])
+    } else {
+        .None
+    }
+}
+
+priv fn Parser.bump(mut p: Parser) -> Option<u32> {
+    if p.pos < p.chars.len() {
+        let c = p.chars[p.pos]
+        p.pos = p.pos + 1
+        .Some(c)
+    } else {
+        .None
+    }
+}
+
+priv fn is_ws(c: u32) -> bool {
+    c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D
+}
+
+priv fn Parser.skip_ws(mut p: Parser) {
+    while p.pos < p.chars.len() && is_ws(p.chars[p.pos]) {
+        p.pos = p.pos + 1
+    }
+}
+
+priv fn hex_val(c: u32) -> Option<u32> {
+    if c >= 0x30 && c <= 0x39 {
+        .Some(c - 0x30)
+    } else if c >= 0x41 && c <= 0x46 {
+        .Some(c - 0x41 + 10)
+    } else if c >= 0x61 && c <= 0x66 {
+        .Some(c - 0x61 + 10)
+    } else {
+        .None
+    }
+}
+
+priv fn Parser.hex4(mut p: Parser) -> u32 fails { TextError } {
+    let value: u32 = 0
+    for _ in 0..4 {
+        let ch = match p.bump() {
+            .Some(c) => c
+            .None => fail text_err(fail_at("unterminated unicode escape", p.pos))
+        }
+        let digit = match hex_val(ch) {
+            .Some(d) => d
+            .None => fail text_err(fail_at("invalid unicode escape", p.pos))
+        }
+        value = value * 16 + digit
+    }
+    value
+}
+
+priv fn Parser.string(mut p: Parser) -> str fails { TextError } {
+    match p.bump() {
+        .Some(c) if c == 0x22 => {}
+        _ => fail text_err(fail_at("expected a string", p.pos))
+    }
+    let out = ""
+    while true {
+        let ch = match p.bump() {
+            .Some(c) => c
+            .None => fail text_err(fail_at("unterminated string", p.pos))
+        }
+        if ch == 0x22 {
+            return out
+        }
+        if ch == 0x5C {
+            let esc = match p.bump() {
+                .Some(c) => c
+                .None => fail text_err(fail_at("unterminated escape", p.pos))
+            }
+            match esc {
+                0x22 => out.push("\"")
+                0x5C => out.push("\\")
+                0x2F => out.push("/")
+                0x62 => out.push("\u{0008}")
+                0x66 => out.push("\u{000C}")
+                0x6E => out.push("\n")
+                0x72 => out.push("\r")
+                0x74 => out.push("\t")
+                0x75 => {
+                    let first = p.hex4()?
+                    let code: u32 = if first >= 0xD800 && first <= 0xDBFF {
+                        let b1 = p.bump()
+                        let b2 = p.bump()
+                        if b1 != .Some(0x5C) || b2 != .Some(0x75) {
+                            fail text_err(fail_at("unpaired surrogate escape", p.pos))
+                        }
+                        let second = p.hex4()?
+                        if !(second >= 0xDC00 && second <= 0xDFFF) {
+                            fail text_err(fail_at("invalid low surrogate escape", p.pos))
+                        }
+                        0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00)
+                    } else if first >= 0xDC00 && first <= 0xDFFF {
+                        fail text_err(fail_at("unexpected low surrogate escape", p.pos))
+                    } else {
+                        first
+                    }
+                    if code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF) {
+                        fail text_err(fail_at("invalid unicode escape", p.pos))
+                    }
+                    out.push(std.text.from_scalar(code))
+                }
+                _ => fail text_err(fail_at("unknown string escape", p.pos))
+            }
+        } else if ch < 0x20 {
+            fail text_err(fail_at("control character in string", p.pos))
+        } else {
+            out.push(std.text.from_scalar(ch))
+        }
+    }
+    out
+}
+
+priv fn Parser.number_text(mut p: Parser) -> str fails { TextError } {
+    let start = p.pos
+    while p.pos < p.chars.len() {
+        let c = p.chars[p.pos]
+        if (c >= 0x30 && c <= 0x39) || c == 0x2D || c == 0x2B || c == 0x2E || c == 0x65 || c == 0x45 {
+            p.pos = p.pos + 1
+        } else {
+            break
+        }
+    }
+    if p.pos == start {
+        fail text_err(fail_at("expected a number", p.pos))
+    }
+    let out = ""
+    for i in start..p.pos {
+        out.push(std.text.from_scalar(p.chars[i]))
+    }
+    out
+}
+
+priv fn Parser.keyword(mut p: Parser, word: str) -> () fails { TextError } {
+    for expected: u32 in word.chars() {
+        if p.bump() != .Some(expected) {
+            fail text_err(fail_at("invalid literal", p.pos))
+        }
+    }
+}
+
+priv fn Parser.value(mut p: Parser) -> Json fails { TextError } {
+    p.skip_ws()
+    let ch = match p.peek() {
+        .Some(c) => c
+        .None => fail text_err(fail_at("expected a JSON value", p.pos))
+    }
+    if ch == 0x7B {
+        p.object()?
+    } else if ch == 0x5B {
+        p.array()?
+    } else if ch == 0x22 {
+        .Str(p.string()?)
+    } else if ch == 0x2D || (ch >= 0x30 && ch <= 0x39) {
+        .Number(p.number_text()?)
+    } else if ch == 0x74 {
+        p.keyword("true")?
+        .Bool(true)
+    } else if ch == 0x66 {
+        p.keyword("false")?
+        .Bool(false)
+    } else if ch == 0x6E {
+        p.keyword("null")?
+        .Null
+    } else {
+        fail text_err(fail_at("expected a JSON value", p.pos))
+    }
+}
+
+priv fn Parser.object(mut p: Parser) -> Json fails { TextError } {
+    if p.bump() != .Some(0x7B) {
+        fail text_err(fail_at("expected an object", p.pos))
+    }
+    let fields: Vec<(str, Json)> = []
+    p.skip_ws()
+    if p.peek() == .Some(0x7D) {
+        p.pos = p.pos + 1
+        return .Object(fields)
+    }
+    while true {
+        p.skip_ws()
+        let key = p.string()?
+        p.skip_ws()
+        if p.bump() != .Some(0x3A) {
+            fail text_err(fail_at("expected ':' after a key", p.pos))
+        }
+        let value = p.value()?
+        fields.push((key, value))
+        p.skip_ws()
+        match p.bump() {
+            .Some(0x2C) => continue
+            .Some(0x7D) => return .Object(fields)
+            _ => fail text_err(fail_at("expected ',' or '}' in the JSON object", p.pos))
+        }
+    }
+    .Null
+}
+
+priv fn Parser.array(mut p: Parser) -> Json fails { TextError } {
+    if p.bump() != .Some(0x5B) {
+        fail text_err(fail_at("expected an array", p.pos))
+    }
+    let items: Vec<Json> = []
+    p.skip_ws()
+    if p.peek() == .Some(0x5D) {
+        p.pos = p.pos + 1
+        return .Array(items)
+    }
+    while true {
+        items.push(p.value()?)
+        p.skip_ws()
+        match p.bump() {
+            .Some(0x2C) => continue
+            .Some(0x5D) => return .Array(items)
+            _ => fail text_err(fail_at("expected ',' or ']' in the JSON array", p.pos))
+        }
+    }
+    .Null
+}
+
+pub fn parse_json(text: str) -> Json fails { TextError } {
+    let p = Parser.new(text)
+    let mut_ok = false
+    for c in p.chars {
+        if !is_ws(c) {
+            mut_ok = true
+            break
+        }
+    }
+    if !mut_ok {
+        fail text_err("the file is empty")
+    }
+    let value = p.value()?
+    p.skip_ws()
+    if p.peek().is_some() {
+        fail text_err(fail_at("unexpected text after the JSON value", p.pos))
+    }
+    value
+}
+
+priv fn field(j: Json, name: str) -> Option<Json> {
+    if j is .Object(fields) {
+        let i = fields.len()
+        while i > 0 {
+            i = i - 1
+            if fields[i].0 == name {
+                return .Some(fields[i].1.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn as_str(move j: Json) -> Option<str> {
+    match move j {
+        .Str(s) => .Some(s)
+        _ => .None
+    }
+}
+
+priv fn as_array(move j: Json) -> Option<Vec<Json>> {
+    match move j {
+        .Array(items) => .Some(items)
+        _ => .None
+    }
+}
+
+priv fn integer_of(v: Json) -> Option<i64> {
+    if v is .Number(text) {
+        let n = std.text.parse_i64(text) ?? return .None
+        return .Some(n)
+    }
+    .None
+}
+
+priv fn parse_event(value: Json, macro_index: u64, event_index: u64) -> MacroEvent fails { TextError } {
+    let where_ = "Macro ${macro_index + 1} event ${event_index + 1}"
+    let action = match field(value.clone(), "Action") {
+        .Some(v) => match as_str(v) {
+            .Some(s) => s
+            .None => fail text_err("${where_}: missing string \"Action\" (\"down\" or \"up\")")
+        }
+        .None => fail text_err("${where_}: missing string \"Action\" (\"down\" or \"up\")")
+    }
+    let down = if action == "down" {
+        true
+    } else if action == "up" {
+        false
+    } else {
+        fail text_err("${where_}: unsupported Action \"${action}\" (expected \"down\" or \"up\")")
+    }
+    let button = match field(value.clone(), "Button") {
+        .Some(v) => match integer_of(v) {
+            .Some(n) => n
+            .None => fail text_err("${where_}: missing integer \"Button\"")
+        }
+        .None => fail text_err("${where_}: missing integer \"Button\"")
+    }
+    if button < 0 || button > 255 {
+        fail text_err("${where_}: Button ${button} is outside 0..=255")
+    }
+    let delay_token = match field(value.clone(), "Delay") {
+        .Some(v) => v
+        .None => fail text_err("${where_}: missing \"Delay\"")
+    }
+    let delay: u64 = match delay_token {
+        .Str(text) => {
+            let trimmed = std.text.trim(text)
+            std.text.parse_u64(trimmed) ?? fail text_err("${where_}: Delay \"${text}\" is not a decimal millisecond value")
+        }
+        .Number(text) => std.text.parse_u64(text) ?? fail text_err("${where_}: Delay \"${text}\" is not a whole millisecond value")
+        _ => fail text_err("${where_}: Delay must be a decimal string or integer")
+    }
+    if delay > 65535 {
+        fail text_err("${where_}: Delay ${delay} ms is over the 65535 ms maximum")
+    }
+    let ty = match field(value.clone(), "Type") {
+        .Some(v) => match integer_of(v) {
+            .Some(n) => n
+            .None => fail text_err("${where_}: missing integer \"Type\"")
+        }
+        .None => fail text_err("${where_}: missing integer \"Type\"")
+    }
+    let code: u8 = if ty == 10 {
+        MACRO_EVENT_KEYBOARD
+    } else if ty == 1 {
+        MACRO_EVENT_MOUSE
+    } else {
+        fail text_err("${where_}: unsupported Type ${ty} (expected 10 for a key or 1 for a mouse button)")
+    }
+    let event = MacroEvent { delay_ms: delay.to_u16(), code, button: button.to_u8(), down }
+    validate_macro_event(event) catch { e => fail text_err("${where_}: ${e.message}") }
+    event
+}
+
+priv fn parse_macro_object(value: Json, fallback_name: Option<str>, index: u64) -> Macro fails { TextError } {
+    if !(value is .Object(_)) {
+        fail text_err("Macro ${index + 1} is not a JSON object")
+    }
+    let guid = match field(value.clone(), "Guid") {
+        .Some(v) => match as_str(v) {
+            .Some(s) => s
+            .None => fail text_err("Macro ${index + 1}: \"Guid\" must be a string")
+        }
+        .None => ""
+    }
+    let name = match field(value.clone(), "MacroName") {
+        .Some(v) => match as_str(v) {
+            .Some(s) => s
+            .None => fail text_err("Macro ${index + 1}: \"MacroName\" must be a string")
+        }
+        .None => match fallback_name {
+            .Some(n) => n.clone()
+            .None => ""
+        }
+    }
+    let events_json = match field(value.clone(), "Events") {
+        .Some(v) => match as_array(v) {
+            .Some(items) => items
+            .None => fail text_err("Macro ${index + 1}: \"Events\" must be an array")
+        }
+        .None => fail text_err("Macro ${index + 1}: missing \"Events\" array")
+    }
+    if events_json.len() == 0 {
+        fail text_err("Macro ${index + 1} has no steps (the Events array is empty)")
+    }
+    let events: Vec<MacroEvent> = []
+    let i: u64 = 0
+    for event_json in events_json {
+        events.push(parse_event(event_json, index, i)?)
+        i = i + 1
+    }
+    Macro { guid, name, events }
+}
+
+pub fn parse_mac_object(text: str) -> Macro fails { TextError } {
+    let json = parse_json(text)?
+    if !(json is .Object(_)) {
+        fail text_err("expected a JSON object for a .mac macro")
+    }
+    if field(json.clone(), "Format").is_some() {
+        fail text_err("this is an M725 Control macro library file, not a single .mac macro")
+    }
+    if field(json.clone(), "Version") is .Some(version) {
+        match integer_of(version) {
+            .Some(v) if v == 64 => {}
+            .Some(v) => fail text_err("unsupported .mac Version ${v}; this build reads Version ${MAC_FILE_VERSION}")
+            .None => fail text_err("\"Version\" must be an integer")
+        }
+    }
+    parse_macro_object(json, .None, 0) catch { e => fail text_err(std.text.replace(e.message(), "Macro 1", "The .mac file")) }
+}
+
+pub fn parse_macro_library(text: str) -> Vec<Macro> fails { TextError } {
+    let json = parse_json(text)?
+    match field(json.clone(), "Format") {
+        .Some(v) => match as_str(v) {
+            .Some(f) => {
+                if f != MACRO_LIBRARY_FORMAT {
+                    fail text_err("unsupported macro library format \"${f}\" (expected \"${MACRO_LIBRARY_FORMAT}\")")
+                }
+            }
+            .None => fail text_err("not an M725 Control macro library (missing \"Format\": \"${MACRO_LIBRARY_FORMAT}\")")
+        }
+        .None => fail text_err("not an M725 Control macro library (missing \"Format\": \"${MACRO_LIBRARY_FORMAT}\")")
+    }
+    match field(json.clone(), "Version") {
+        .Some(v) => match integer_of(v) {
+            .Some(n) => {
+                if n != 1 {
+                    fail text_err("unsupported macro library version ${n}; this build reads version ${MACRO_LIBRARY_VERSION}")
+                }
+            }
+            .None => fail text_err("the macro library has no integer \"Version\"")
+        }
+        .None => fail text_err("the macro library has no integer \"Version\"")
+    }
+    let items = match field(json.clone(), "Macros") {
+        .Some(v) => match as_array(v) {
+            .Some(items) => items
+            .None => fail text_err("the macro library has no \"Macros\" array")
+        }
+        .None => fail text_err("the macro library has no \"Macros\" array")
+    }
+    let macros: Vec<Macro> = []
+    let i: u64 = 0
+    for item in items {
+        macros.push(parse_macro_object(item, .None, i)?)
+        i = i + 1
+    }
+    macros
+}
+
+pub fn parse_macros_file(text: str) -> Vec<Macro> fails { TextError } {
+    let json = parse_json(text)?
+    if field(json, "Format").is_some() {
+        parse_macro_library(text)?
+    } else {
+        let m = parse_mac_object(text)?
+        [m]
+    }
+}
+
+priv fn json_string_literal(value: str) -> str {
+    let out = "\""
+    for ch: u32 in value.chars() {
+        if ch == 0x22 {
+            out.push("\\\"")
+        } else if ch == 0x5C {
+            out.push("\\\\")
+        } else if ch == 0x0A {
+            out.push("\\n")
+        } else if ch == 0x0D {
+            out.push("\\r")
+        } else if ch == 0x09 {
+            out.push("\\t")
+        } else if ch < 0x20 {
+            out.push("\\u00${hex2(ch.to_u8())}")
+        } else {
+            out.push(std.text.from_scalar(ch))
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn format_event(event: MacroEvent) -> str {
+    let action = if event.down { "down" } else { "up" }
+    "{\"Action\":\"${action}\",\"Button\":${event.button},\"Delay\":\"${event.delay_ms}\",\"Type\":${event.code}}"
+}
+
+priv fn format_events(events: [MacroEvent], indent: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    for event in events {
+        out.push(indent)
+        out.push(format_event(event))
+        if i + 1 < events.len() {
+            out.push(",")
+        }
+        out.push("\r\n")
+        i = i + 1
+    }
+    out
+}
+
+pub fn format_macro_library(macros: [Macro]) -> str {
+    let out = "{\r\n"
+    out.push("  \"Format\": \"${MACRO_LIBRARY_FORMAT}\",\r\n")
+    out.push("  \"Version\": ${MACRO_LIBRARY_VERSION},\r\n")
+    if macros.len() == 0 {
+        out.push("  \"Macros\": []\r\n")
+    } else {
+        out.push("  \"Macros\": [\r\n")
+        let mi: u64 = 0
+        for m in macros {
+            out.push("    {\r\n")
+            out.push("      \"Guid\": ${json_string_literal(m.guid)},\r\n")
+            out.push("      \"MacroName\": ${json_string_literal(m.name)},\r\n")
+            out.push("      \"Events\": [\r\n")
+            out.push(format_events(m.events, "        "))
+            out.push("      ]\r\n")
+            out.push(if mi + 1 < macros.len() { "    },\r\n" } else { "    }\r\n" })
+            mi = mi + 1
+        }
+        out.push("  ]\r\n")
+    }
+    out.push("}\r\n")
+    out
+}
+
+pub fn format_mac_file(macro_: Macro) -> str {
+    let out = "{\r\n"
+    out.push("  \"Events\": [\r\n")
+    out.push(format_events(macro_.events, "    "))
+    out.push("  ],\r\n")
+    out.push("  \"Guid\": ${json_string_literal(macro_.guid)},\r\n")
+    out.push("  \"MacroName\": ${json_string_literal(macro_.name)},\r\n")
+    out.push("  \"Version\": ${MAC_FILE_VERSION}\r\n")
+    out.push("}\r\n")
+    out
+}
+
+pub fn validate_macro_library(macros: [Macro]) -> () fails { TextError } {
+    let i: u64 = 0
+    for m in macros {
+        if m.events.len() == 0 {
+            fail text_err("Macro ${i + 1} has no steps; a macro needs at least one step")
+        }
+        let j: u64 = 0
+        for event in m.events {
+            validate_macro_event(event) catch { e => fail text_err("Macro ${i + 1} step ${j + 1}: ${e.message}") }
+            j = j + 1
+        }
+        i = i + 1
+    }
+}

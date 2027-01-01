@@ -1,0 +1,57 @@
+namespace m725.gui
+
+test "motion_ease_out_is_monotonic_and_lands_exactly" {
+    assert ease_out(0.0) == 0.0
+    assert ease_out(1.0) == 1.0
+    let previous: f32 = 0.0
+    let step: u64 = 1
+    while step <= 10 {
+        let value = ease_out(step.to_f32() / 10.0)
+        assert value > previous
+        previous = value
+        step = step + 1u64
+    }
+    assert ease_out(-1.0) == 0.0
+    assert ease_out(4.0) == 1.0
+}
+
+test "motion_ease_out_departs_faster_than_it_lands" {
+    assert ease_out(0.5) > 0.5
+    assert ease_out(0.25) > 0.25
+}
+
+test "motion_settle_travel_reaches_zero" {
+    assert settle_y(1.0, 6.0) == 0.0
+    let first = settle_y(0.0, 6.0) - 6.0
+    assert std.f32.abs(first) < 0.00001
+}
+
+test "motion_breathe_is_a_slow_periodic_zero_to_one_wave" {
+    assert std.f32.abs(breathe(0.0, 6.0)) < 0.000001
+    assert std.f32.abs(breathe(3.0, 6.0) - 1.0) < 0.000001
+    assert std.f32.abs(breathe(6.0, 6.0)) < 0.000001
+    assert std.f32.abs(breathe(9.0, 6.0) - 1.0) < 0.00001
+    let previous: f32 = 0.0
+    let step: u64 = 1
+    while step <= 10 {
+        let value = breathe(step.to_f64() * 0.3, 6.0)
+        assert value >= 0.0 && value <= 1.0
+        assert value >= previous
+        previous = value
+        step = step + 1u64
+    }
+    assert breathe(-1.5, 6.0) >= 0.0
+}
+
+test "motion_reduced_flag_accepts_common_truthy_values" {
+    assert reduced_value(.Some("1"))
+    assert reduced_value(.Some("true"))
+    assert reduced_value(.Some("TRUE"))
+    assert reduced_value(.Some(" yes "))
+    assert reduced_value(.Some("On"))
+    assert !reduced_value(.None)
+    assert !reduced_value(.Some(""))
+    assert !reduced_value(.Some("0"))
+    assert !reduced_value(.Some("false"))
+    assert !reduced_value(.Some("off"))
+}

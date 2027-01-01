@@ -1,0 +1,495 @@
+namespace m725.gui
+
+// Named local profiles for the GUI. Mirrors crates/m725-gui/src/profile_store.rs.
+// A profile is the same v1 text backup format as `m725-cli backup`, plus one
+// extra `# profile: <name>` comment line. Profiles are local files only.
+
+pub const PROFILE_MAX_NAME_CHARS: u64 = 40
+pub const PROFILE_FORBIDDEN_CHARS: str = "<>:\"/\\|?#%&*="
+pub const PROFILE_EXPORT_FORMAT: str = "m725-control-profile"
+pub const PROFILE_EXPORT_VERSION: u32 = 1
+
+@derive(Eq, Show)
+pub struct ProfileEntry {
+    pub path: str
+    pub name: str
+    pub stamp_key: Option<u64>
+    pub size_bytes: u64
+    pub readable: bool
+    pub summary: str
+}
+
+pub fn profiles_dir_under(data_dir: str) -> str {
+    std.path.join(data_dir, "profiles")
+}
+
+pub fn profiles_dir() -> str needs { std.sys.Env } {
+    let base = match std.sys.Env.var_non_empty("M725_GUI_DATA_DIR") {
+        .Some(dir) => dir
+        .None => data_dir()
+    }
+    profiles_dir_under(base)
+}
+
+priv fn profile_is_control_scalar(c: u32) -> bool {
+    c < 0x20 || (c >= 0x7F && c <= 0x9F)
+}
+
+priv fn forbidden_char(c: u32) -> bool {
+    if c > 127 {
+        return false
+    }
+    std.text.contains(PROFILE_FORBIDDEN_CHARS, std.text.from_scalar(c))
+}
+
+pub fn validate_profile_name(raw: str) -> str fails { StoreError } {
+    let name = std.text.trim(raw)
+    if name.len() == 0 {
+        fail store_err("Enter a profile name.")
+    }
+    for c: u32 in name.chars() {
+        if profile_is_control_scalar(c) {
+            fail store_err("Profile names cannot contain control characters.")
+        }
+    }
+    for c: u32 in name.chars() {
+        if forbidden_char(c) {
+            let bad = std.text.from_scalar(c)
+            fail store_err("Profile names cannot contain '${bad}'. Avoid these characters: ${PROFILE_FORBIDDEN_CHARS}")
+        }
+    }
+    if std.text.char_count(name) > PROFILE_MAX_NAME_CHARS {
+        fail store_err("Profile names are limited to ${PROFILE_MAX_NAME_CHARS} characters.")
+    }
+    name
+}
+
+pub fn profile_text(backup: m725.cli.Backup, name: str) -> str {
+    let text = m725.cli.Backup.to_text(backup)
+    let pair = std.text.split_once(text, "\n") catch {
+        _ => std.text.Pair { before: text.clone(), after: "" }
+    }
+    "${pair.before}\n# profile: ${name}\n${pair.after}"
+}
+
+pub fn profile_name_from_text(text: str) -> Option<str> {
+    let lines = std.text.lines(text)
+    for line in lines {
+        let rest = std.text.strip_prefix(line, "# profile: ") catch { _ => continue }
+        let name = std.text.trim(rest)
+        if name.len() > 0 {
+            return .Some(name)
+        }
+    }
+    .None
+}
+
+priv fn path_file_stem(path: str) -> str {
+    let name = std.path.file_name(path) catch { _ => return "profile" }
+    let dot = std.text.rfind(name, ".") catch { _ => return name.clone() }
+    if dot == 0 {
+        return name
+    }
+    name[0..dot].clone()
+}
+
+pub fn save_profile(dir: str, backup: m725.cli.Backup, raw_name: str, now_secs: u64) -> ProfileEntry needs { std.sys.Fs } fails { StoreError } {
+    let name = validate_profile_name(raw_name)?
+    std.sys.Fs.make_dir_all(dir) catch {
+        e => fail store_err("could not create profile folder \"${dir}\": ${e}")
+    }
+    let lower_name = std.text.lower(name)
+    let existing = list_profiles(dir)?
+    for entry in existing {
+        if entry.readable && std.text.lower(entry.name) == lower_name {
+            fail store_err("A profile named \"${name}\" already exists. Choose another name or delete it first.")
+        }
+    }
+    let stamp = format_utc_stamp(now_secs)
+    let text = profile_text(backup, name.clone())
+    for n in 0..1000u64 {
+        let file_name = if n == 0 {
+            "profile-${stamp}.txt"
+        } else {
+            "profile-${stamp}-${n}.txt"
+        }
+        let path = std.path.join(dir, file_name.clone())
+        let exists = std.sys.Fs.exists(path.clone()) catch {
+            e => fail store_err("could not create profile \"${path}\": ${e}")
+        }
+        if exists {
+            continue
+        }
+        let fd = std.sys.Fs.open(path.clone(), .CreateNew) catch {
+            e => fail store_err("could not create profile \"${path}\": ${e}")
+        }
+        let size_bytes = text.len()
+        let bytes = std.text.into_bytes(text.clone())
+        std.sys.Fs.write_all(fd, std.bytes.Bytes.view_of(bytes)) catch {
+            e => {
+                std.sys.close_quiet(move fd)
+                std.sys.Fs.remove(path.clone()) catch { _ => {} }
+                fail store_err("could not write profile \"${path}\": ${e}")
+            }
+        }
+        std.sys.close_quiet(move fd)
+        return ProfileEntry {
+            path,
+            name,
+            stamp_key: parse_stamp_key(file_name),
+            size_bytes,
+            readable: true,
+            summary: summarize_backup(backup),
+        }
+    }
+    fail store_err("could not find a free profile filename in \"${dir}\" (1000 files with the same timestamp)")
+}
+
+priv fn profile_stat_len(path: str) -> u64 needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) catch {
+        _ => return 0
+    }
+    stat.len
+}
+
+priv fn compare_profile_desc(a: ProfileEntry, b: ProfileEntry) -> std.Ordering {
+    let stamp = match (b.stamp_key, a.stamp_key) {
+        (.Some(x), .Some(y)) => x.cmp(y)
+        (.Some(_), .None) => std.Ordering.Greater
+        (.None, .Some(_)) => std.Ordering.Less
+        (.None, .None) => std.Ordering.Equal
+    }
+    if stamp != .Equal {
+        return stamp
+    }
+    let by_name = std.text.cmp(b.name, a.name)
+    if by_name != .Equal {
+        return by_name
+    }
+    std.text.cmp(b.path, a.path)
+}
+
+priv fn entry_name_readable_summary(path: str, stem: str) -> (str, bool, str) needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch {
+        e => return (stem.clone(), false, "Not a valid profile: ${e}")
+    }
+    let text = std.text.from_utf8(bytes) catch {
+        _ => return (stem.clone(), false, "Not a valid profile: stream did not contain valid UTF-8")
+    }
+    let backup = m725.cli.Backup.from_text(text.clone()) catch {
+        e => {
+            let name = profile_name_from_text(text) ?? stem.clone()
+            return (name, false, "Not a valid profile: ${e.message()}")
+        }
+    }
+    let name = profile_name_from_text(text) ?? stem.clone()
+    (name, true, summarize_backup(backup))
+}
+
+pub fn list_profiles(dir: str) -> Vec<ProfileEntry> needs { std.sys.Fs } fails { StoreError } {
+    let exists = std.sys.Fs.exists(dir) catch {
+        e => fail store_err("could not list profile folder \"${dir}\": ${e}")
+    }
+    if !exists {
+        let empty: Vec<ProfileEntry> = []
+        return empty
+    }
+    let dir_entries = std.sys.Fs.list(dir) catch {
+        e => fail store_err("could not list profile folder \"${dir}\": ${e}")
+    }
+    let entries: Vec<ProfileEntry> = []
+    for entry in dir_entries {
+        if entry.kind != .File {
+            continue
+        }
+        let file_name = entry.name.clone()
+        let ext = std.path.extension(file_name) catch { _ => "" }
+        if ext != "txt" {
+            continue
+        }
+        let path = std.path.join(dir, file_name.clone())
+        let size_bytes = profile_stat_len(path.clone())
+        let stamp_key = parse_stamp_key(file_name)
+        let stem = path_file_stem(path.clone())
+        let (name, readable, summary) = entry_name_readable_summary(path.clone(), stem)
+        entries.push(ProfileEntry { path, name, stamp_key, size_bytes, readable, summary })
+    }
+    entries.sort_by { a, b => compare_profile_desc(a, b) }
+    entries
+}
+
+pub fn read_profile(path: str) -> (m725.cli.Backup, str) needs { std.sys.Fs } fails { StoreError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        e => fail store_err("could not read profile \"${path}\": ${e}")
+    }
+    let text = std.text.from_utf8(bytes) catch {
+        _ => fail store_err("could not read profile \"${path}\": stream did not contain valid UTF-8")
+    }
+    let backup = m725.cli.Backup.from_text(text.clone()) catch {
+        e => fail store_err("invalid profile \"${path}\": ${e.message()}")
+    }
+    let name = profile_name_from_text(text) ?? path_file_stem(path)
+    (backup, name)
+}
+
+pub fn delete_profile(path: str) -> () needs { std.sys.Fs } fails { StoreError } {
+    std.sys.Fs.remove(path) catch {
+        e => fail store_err("could not delete profile \"${path}\": ${e}")
+    }
+}
+
+priv fn ensure_name_available(dir: str, name: str, ignore: Option<str>) -> () needs { std.sys.Fs } fails { StoreError } {
+    let lower = std.text.lower(name)
+    let entries = list_profiles(dir)?
+    for entry in entries {
+        if !entry.readable {
+            continue
+        }
+        let skip = match ignore {
+            .Some(p) => p == entry.path
+            .None => false
+        }
+        if !skip && std.text.lower(entry.name) == lower {
+            fail store_err("A profile named \"${entry.name}\" already exists. Choose another name or delete it first.")
+        }
+    }
+}
+
+pub fn rename_profile(path: str, raw_new_name: str) -> (m725.cli.Backup, str) needs { std.sys.Fs } fails { StoreError } {
+    let new_name = validate_profile_name(raw_new_name)?
+    let (backup, old_name) = read_profile(path)?
+    let dir = match (try std.path.parent(path)) {
+        .Ok(p) => if p.len() > 0 { p } else { "." }
+        .Err(_) => "."
+    }
+    ensure_name_available(dir, new_name, .Some(path.clone()))?
+    if new_name == old_name {
+        return (backup, old_name)
+    }
+    let text = profile_text(backup, new_name.clone())
+    std.sys.write_text(path, text) catch {
+        e => fail store_err("could not rename profile \"${path}\": ${e}")
+    }
+    (backup, new_name)
+}
+
+pub fn copy_profile(dir: str, source: str, raw_new_name: str, now_secs: u64) -> ProfileEntry needs { std.sys.Fs } fails { StoreError } {
+    let (backup, _source_name) = read_profile(source)?
+    save_profile(dir, backup, raw_new_name, now_secs)?
+}
+
+pub fn reset_profile_to_defaults(path: str) -> (m725.cli.Backup, str) needs { std.sys.Fs } fails { StoreError } {
+    let (backup, name) = read_profile(path)?
+    let reset = factory_default_backup(backup)
+    let text = profile_text(reset, name.clone())
+    std.sys.write_text(path, text) catch {
+        e => fail store_err("could not reset profile \"${path}\": ${e}")
+    }
+    (reset, name)
+}
+
+priv fn json_string_literal(value: str) -> str {
+    let out = "\""
+    for c: u32 in value.chars() {
+        if c == 0x22 {
+            out.push("\\\"")
+        } else if c == 0x5C {
+            out.push("\\\\")
+        } else if c == 0x0A {
+            out.push("\\n")
+        } else if c == 0x0D {
+            out.push("\\r")
+        } else if c == 0x09 {
+            out.push("\\t")
+        } else if c == 0x08 {
+            out.push("\\b")
+        } else if c == 0x0C {
+            out.push("\\f")
+        } else if c < 0x20 {
+            out.push("\\u${std.text.fmt_hex_u64(c.to_u64(), 4)}")
+        } else {
+            out.push(std.text.from_scalar(c))
+        }
+    }
+    out.push("\"")
+    out
+}
+
+pub fn export_profile_json(backup: m725.cli.Backup, name: str, now_secs: u64) -> str {
+    let exported = format_utc_display(now_secs)
+    let summary = summarize_backup(backup)
+    let backup_text = m725.cli.Backup.to_text(backup)
+    let out = "{\n"
+    out.push("  \"format\": ${json_string_literal(PROFILE_EXPORT_FORMAT)},\n")
+    out.push("  \"version\": ${PROFILE_EXPORT_VERSION},\n")
+    out.push("  \"name\": ${json_string_literal(name)},\n")
+    out.push("  \"exported\": ${json_string_literal(exported)},\n")
+    out.push("  \"summary\": ${json_string_literal(summary)},\n")
+    out.push("  \"backup_v1\": ${json_string_literal(backup_text)}\n")
+    out.push("}\n")
+    out
+}
+
+pub fn export_file_stem(name: str) -> str {
+    let out = ""
+    let pending_dash = false
+    for ch: u32 in std.text.trim(name).chars() {
+        if std.text.is_alphanumeric(std.text.Char(ch)) || ch == 0x5F || ch == 0x2D {
+            if pending_dash && out.len() > 0 {
+                out.push("-")
+            }
+            pending_dash = false
+            out.push(std.text.from_scalar(ch))
+        } else {
+            pending_dash = true
+        }
+    }
+    let capped = ""
+    let taken: u64 = 0
+    for ch: u32 in out.chars() {
+        if taken >= 60 {
+            break
+        }
+        capped.push(std.text.from_scalar(ch))
+        taken = taken + 1
+    }
+    let trimmed = std.text.trim_matches(capped, "-")
+    if trimmed.len() == 0 {
+        "profile"
+    } else {
+        trimmed
+    }
+}
+
+pub fn profile_default_export_path(profiles_dir: str, name: str) -> str {
+    let parent = std.path.parent(profiles_dir) catch { _ => "" }
+    let base = if parent.len() == 0 { "" } else { parent }
+    std.path.join(std.path.join(base, "exports"), "${export_file_stem(name)}.json")
+}
+
+pub fn profile_write_export_file(path: str, backup: m725.cli.Backup, name: str, now_secs: u64) -> () needs { std.sys.Fs } fails { StoreError } {
+    if path.len() == 0 {
+        fail store_err("Enter a file path for the export.")
+    }
+    let parent = std.path.parent(path) catch { _ => "" }
+    if parent.len() > 0 {
+        std.sys.Fs.make_dir_all(parent) catch {
+            e => fail store_err("could not create export folder \"${parent}\": ${e}")
+        }
+    }
+    let text = export_profile_json(backup, name, now_secs)
+    let fd = std.sys.Fs.open(path, .CreateNew) catch {
+        e => {
+            let exists = std.sys.Fs.exists(path) catch { _ => false }
+            if exists {
+                let shown = std.path.file_name(path) catch { _ => path }
+                fail store_err("A file named \"${shown}\" already exists. Choose another file name.")
+            }
+            fail store_err("could not create export \"${path}\": ${e}")
+        }
+    }
+    let bytes = std.text.into_bytes(text)
+    std.sys.Fs.write_all(fd, std.bytes.Bytes.view_of(bytes)) catch {
+        e => {
+            std.sys.close_quiet(move fd)
+            fail store_err("could not write export \"${path}\": ${e}")
+        }
+    }
+    std.sys.close_quiet(move fd)
+}
+
+priv fn find_field(fields: [(str, m725.protocol.Json)], name: str) -> Option<m725.protocol.Json> {
+    for i in 0..fields.len() {
+        if fields[i].0 == name {
+            return .Some(fields[i].1.clone())
+        }
+    }
+    .None
+}
+
+pub fn parse_exported_profile(text: str) -> (m725.cli.Backup, str) fails { StoreError } {
+    let without_bom = if std.text.starts_with(text, "\u{FEFF}") { text[3..] } else { text }
+    let trimmed = std.text.trim(without_bom)
+    if trimmed.len() == 0 {
+        fail store_err("The profile file is empty.")
+    }
+    if !std.text.starts_with(trimmed, "{") {
+        let backup = m725.cli.Backup.from_text(text) catch {
+            e => fail store_err("Not a profile export or v1 backup text: ${e.message()}")
+        }
+        let name = profile_name_from_text(text) ?? ""
+        return (backup, name)
+    }
+    let json = m725.protocol.parse_json(trimmed) catch {
+        e => fail store_err("Not valid JSON: ${e.message()}")
+    }
+    let fields = match json {
+        .Object(fs) => fs
+        _ => fail store_err("Not valid JSON: expected a JSON object")
+    }
+    let format_ok = match find_field(fields, "format") {
+        .Some(v) => match v {
+            .Str(s) => s == PROFILE_EXPORT_FORMAT
+            _ => false
+        }
+        .None => false
+    }
+    if !format_ok {
+        fail store_err("This JSON file is not an M725 Control profile export (expected \"format\": \"${PROFILE_EXPORT_FORMAT}\").")
+    }
+    match find_field(fields, "version") {
+        .Some(v) => match v {
+            .Number(version) => {
+                if version != "1" {
+                    fail store_err("Unsupported profile export version ${version}; this build reads version ${PROFILE_EXPORT_VERSION}.")
+                }
+            }
+            _ => fail store_err("The profile export has no numeric \"version\" (expected ${PROFILE_EXPORT_VERSION}).")
+        }
+        .None => fail store_err("The profile export has no numeric \"version\" (expected ${PROFILE_EXPORT_VERSION}).")
+    }
+    let name = match find_field(fields, "name") {
+        .Some(v) => match v {
+            .Str(s) => std.text.trim(s)
+            _ => fail store_err("The profile export's \"name\" is not a string.")
+        }
+        .None => ""
+    }
+    let backup_text = match find_field(fields, "backup_v1") {
+        .Some(v) => match v {
+            .Str(s) => s
+            _ => fail store_err("The profile export has no \"backup_v1\" text.")
+        }
+        .None => fail store_err("The profile export has no \"backup_v1\" text.")
+    }
+    let backup = m725.cli.Backup.from_text(backup_text) catch {
+        e => fail store_err("The exported backup is not valid: ${e.message()}")
+    }
+    (backup, name)
+}
+
+pub fn import_profile_file(dir: str, source: str, save_as: Option<str>, now_secs: u64) -> ProfileEntry needs { std.sys.Fs } fails { StoreError } {
+    let bytes = std.sys.Fs.read(source) catch {
+        e => fail store_err("could not read profile file \"${source}\": ${e}")
+    }
+    let text = std.text.from_utf8(bytes) catch {
+        _ => fail store_err("could not read profile file \"${source}\": stream did not contain valid UTF-8")
+    }
+    let (backup, embedded_name) = parse_exported_profile(text)?
+    let chosen: Option<str> = match save_as {
+        .Some(s) => {
+            let t = std.text.trim(s)
+            if t.len() > 0 { .Some(t) } else { .None }
+        }
+        .None => .None
+    }
+    let raw_name = match chosen {
+        .Some(name) => name
+        .None => if embedded_name.len() > 0 {
+            embedded_name
+        } else {
+            fail store_err("The profile file has no profile name. Enter a name under \"Save as\".")
+        }
+    }
+    save_profile(dir, backup, raw_name, now_secs)?
+}

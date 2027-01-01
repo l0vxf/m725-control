@@ -1,0 +1,176 @@
+namespace m725.gui
+
+// Native GUI state and message types. Pure data: no window or device access.
+
+pub struct AppToast {
+    pub kind: CalloutKind
+    pub title: str
+    pub lines: Vec<str>
+}
+
+pub enum AppModal {
+    ConfirmDiscardAndRead
+    ConfirmRestore { path: str, label: str, profile: Option<str> }
+    SaveProfile
+    RenameProfile { path: str, name: str }
+    CopyProfile { path: str, name: str }
+    ConfirmResetProfile { path: str, name: str }
+    ExportProfile { path: str, name: str }
+    ImportProfile
+    ConfirmDeleteProfile { path: str, name: str }
+    ConfirmDeleteBackup { path: str, file_name: str }
+    ConfirmDeleteMacro { index: u64 }
+    ExportMacro { index: u64 }
+    ImportMacro
+    ButtonAction { record: u64 }
+    Recorder
+}
+
+pub struct AppState {
+    pub device: DeviceState
+    pub demo_mode: bool
+    pub snapshot: Option<m725.device.Snapshot>
+    pub draft: Option<Draft>
+    pub page: Page
+    pub link: Option<m725.device.LinkKind>
+    pub battery: Option<BatteryUi>
+    pub busy: Option<str>
+    pub load_error: Option<str>
+    pub inline_error: Option<str>
+    pub backups: Vec<BackupEntry>
+    pub backups_error: Option<str>
+    pub profiles: Vec<ProfileEntry>
+    pub profiles_error: Option<str>
+    pub selected_profile: Option<str>
+    pub profile_name: str
+    pub export_path: str
+    pub import_path: str
+    pub import_name: str
+    pub macros: Vec<m725.protocol.Macro>
+    pub applied_library: Vec<m725.protocol.Macro>
+    pub macros_error: Option<str>
+    pub selected_macro: Option<u64>
+    pub editor_new: bool
+    pub editor_name: str
+    pub editor_events: Vec<m725.protocol.MacroEvent>
+    pub editor_selected_row: Option<u64>
+    pub recorder: Option<RecorderState>
+    pub modal: Option<AppModal>
+    pub modal_error: Option<str>
+    pub toast: Option<AppToast>
+    pub theme_mode: ThemeMode
+    pub system_dark: bool
+    pub theme_open: bool
+    pub preset_color_edit: Option<u64>
+    pub sleep_open: Option<u64>
+    pub action_group: u64
+    pub macro_key_group: u64
+    pub macro_release: m725.protocol.MacroRelease
+    pub pending_request: Option<ApplyRequest>
+}
+
+pub fn app_state_new(move device: DeviceState, demo_mode: bool) -> AppState {
+    AppState {
+        device: move device,
+        demo_mode: demo_mode,
+        snapshot: .None,
+        draft: .None,
+        page: .Overview,
+        link: .None,
+        battery: .None,
+        busy: .None,
+        load_error: .None,
+        inline_error: .None,
+        backups: [],
+        backups_error: .None,
+        profiles: [],
+        profiles_error: .None,
+        selected_profile: .None,
+        profile_name: "",
+        export_path: "",
+        import_path: "",
+        import_name: "",
+        macros: [],
+        applied_library: [],
+        macros_error: .None,
+        selected_macro: .None,
+        editor_new: false,
+        editor_name: "",
+        editor_events: [],
+        editor_selected_row: .None,
+        recorder: .None,
+        modal: .None,
+        modal_error: .None,
+        toast: .None,
+        theme_mode: .Dark,
+        system_dark: true,
+        theme_open: false,
+        preset_color_edit: .None,
+        sleep_open: .None,
+        action_group: 0u64,
+        macro_key_group: 0u64,
+        macro_release: .Regular,
+        pending_request: .None,
+    }
+}
+
+pub enum Msg {
+    Noop
+    Nav(Page)
+    Refresh
+    ConfirmRead
+    Discard
+    Apply
+    DismissToast
+    CloseModal
+    ConfirmModal
+    SetThemeMode(u64)
+    ToggleThemeMenu
+    RestorePageDefaults(Page)
+    RestoreAppDefaults
+    SaveBackup
+    RestoreBackup(u64)
+    DeleteBackup(u64)
+    RestoreProfile(u64)
+    SaveProfileOpen
+    RenameProfileOpen(u64)
+    CopyProfileOpen(u64)
+    ResetProfileOpen(u64)
+    ExportProfileOpen(u64)
+    ImportProfileOpen
+    DeleteProfileOpen(u64)
+    SetProfileName(str)
+    SetExportPath(str)
+    SetImportPath(str)
+    SetImportName(str)
+    SetActivePreset(u64)
+    TogglePresetEnabled(u64)
+    SetPresetDpi(u64, f32)
+    SetPresetR(u64, f32)
+    SetPresetG(u64, f32)
+    SetPresetB(u64, f32)
+    TogglePresetColor(u64)
+    SetPolling(u64)
+    SetDebounce(u64)
+    ToggleSleepMenu(u64)
+    PickSleep(u64, u64)
+    OpenButtonAction(u64)
+    PickActionGroup(u64)
+    PickAction(u64, u64)
+    MacroNew
+    MacroSelect(u64)
+    SetMacroName(str)
+    SetMacroGroup(u64)
+    MacroAddKey(u8, u8)
+    MacroDeleteRow(u64)
+    MacroSave
+    MacroRevert
+    DeleteMacroOpen(u64)
+    ExportMacroOpen(u64)
+    ImportMacroOpen
+    SetMacroRelease(u64)
+    StartRecord
+    RecordKey(u8, u8)
+    RecordStop
+    OpenMouseProperties
+}

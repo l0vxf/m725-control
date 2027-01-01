@@ -1,0 +1,871 @@
+namespace m725.gui
+
+// Pure display/decision helpers for the native GUI. No window, device or
+// file access here; every helper is testable under the VM engine.
+
+pub const APP_VERSION: str = "v0.1.0"
+pub const ABOUT_DESCRIPTION: str = "M725 Control is a focused configuration tool for the Redragon M725-LIT over its USB cable or 2.4 GHz receiver. It reads the mouse's current state first and writes only when you click Apply."
+pub const ABOUT_INDEPENDENCE: str = "Independent, unofficial tool. Not affiliated with or endorsed by Redragon."
+pub const ABOUT_DEVELOPER: str = "mayzen"
+pub const ABOUT_DEVELOPER_ROLE: str = "Developer of M725 Control"
+pub const APP_DEFAULTS_HOVER: str = "Load factory defaults for DPI presets, Performance and Buttons as pending changes, and return the theme to Dark. Nothing is written to the mouse until Apply. Saved profiles and backups are not changed."
+
+@derive(Copy, Eq)
+pub enum Page {
+    Overview
+    Presets
+    Performance
+    Buttons
+    Macros
+    Backups
+    About
+}
+
+pub const PAGE_ALL: [Page; 7] = [
+    .Overview, .Presets, .Performance, .Buttons, .Macros, .Backups, .About,
+]
+
+pub fn Page.index(p: Page) -> u64 {
+    match p {
+        .Overview => 0u64
+        .Presets => 1u64
+        .Performance => 2u64
+        .Buttons => 3u64
+        .Macros => 4u64
+        .Backups => 5u64
+        .About => 6u64
+    }
+}
+
+pub fn page_from_index(i: u64) -> Page {
+    match i {
+        0u64 => .Overview
+        1u64 => .Presets
+        2u64 => .Performance
+        3u64 => .Buttons
+        4u64 => .Macros
+        5u64 => .Backups
+        _ => .About
+    }
+}
+
+pub fn Page.nav_label(p: Page) -> str {
+    match p {
+        .Overview => "Overview"
+        .Presets => "DPI presets"
+        .Performance => "Performance"
+        .Buttons => "Buttons"
+        .Macros => "Macros"
+        .Backups => "Backups"
+        .About => "About"
+    }
+}
+
+pub fn Page.title(p: Page) -> str { p.nav_label() }
+
+pub fn Page.subtitle(p: Page) -> str {
+    match p {
+        .Overview => "Your mouse at a glance. Open any page to change its settings."
+        .Presets => "Tune each DPI stage, choose the active one, and adjust its LED colour."
+        .Performance => "Choose how often the mouse reports to this PC."
+        .Buttons => "Reassign what each button does, then verify it by pressing the button."
+        .Macros => "Record, edit and assign mouse macros."
+        .Backups => "Saved snapshots of the mouse state, ready to restore."
+        .About => "Version and credits."
+    }
+}
+
+pub fn is_static_page(p: Page) -> bool { p is .About }
+
+pub fn has_page_defaults(p: Page) -> bool {
+    match p {
+        .Presets | .Performance | .Buttons | .Backups => true
+        _ => false
+    }
+}
+
+pub fn Page.defaults_hover(p: Page) -> str {
+    match p {
+        .Overview => "Overview is read-only. Use Restore app defaults in the sidebar to stage factory defaults for the whole mouse."
+        .Presets => "Load the factory DPI presets (400 / 800 / 1,600 / 2,400 / 4,000 DPI with their original LED colours, all enabled, Dpi3 active) as pending changes. Nothing is written until Apply."
+        .Performance => "Load the factory polling rate (500 Hz), debounce (8 ms) and sleep timers (3 / 10 / 3 / 10 min) as pending changes. Nothing is written until Apply."
+        .Buttons => "Load the original button map as pending changes. Nothing is written until Apply."
+        .Macros => "Macros are stored locally and have no factory defaults. Use the Macros page to create, edit or delete them."
+        .Backups => "Load factory defaults for DPI presets, Performance and Buttons as pending changes. Nothing is written until Apply."
+        .About => "About has no mouse settings to restore."
+    }
+}
+
+/// Stage `page`'s factory defaults in the draft.
+pub fn restore_page_defaults(mut d: Draft, page: Page) -> Result<(), str> {
+    match page {
+        .Overview | .About | .Macros => .Ok(())
+        .Presets => d.restore_preset_defaults()
+        .Performance => d.restore_performance_defaults()
+        .Buttons => d.restore_button_defaults()
+        .Backups => d.restore_all_defaults()
+    }
+}
+
+// Connection and battery helpers.
+
+pub fn link_label(kind: m725.device.LinkKind) -> str {
+    match kind {
+        .Wired => "USB cable"
+        .Receiver => "2.4 GHz receiver"
+    }
+}
+
+pub fn connected_pill_text(kind: Option<m725.device.LinkKind>) -> str {
+    match kind {
+        .Some(k) => "Connected \u{00B7} ${link_label(k)}"
+        .None => "Mouse connected"
+    }
+}
+
+pub enum BatteryUi {
+    Reading(m725.protocol.BatteryReading)
+    Unavailable(str)
+}
+
+pub fn battery_reading_ui(percent: u8, power: m725.protocol.PowerState) -> BatteryUi {
+    .Reading(m725.protocol.BatteryReading { percent, power })
+}
+
+pub fn battery_unavailable_ui(reason: str) -> BatteryUi {
+    .Unavailable(reason.clone())
+}
+
+pub fn battery_chip_text(b: BatteryUi) -> str {
+    match b {
+        .Reading(reading) => match reading.power {
+            .NotCharging => "${reading.percent}%"
+            .Charging => "${reading.percent}% \u{00B7} charging"
+            .FullyCharged => "${reading.percent}% \u{00B7} fully charged"
+        }
+        .Unavailable(_) => "-"
+    }
+}
+
+pub fn battery_short_text(b: BatteryUi) -> str {
+    match b {
+        .Reading(reading) => "${reading.percent}%"
+        .Unavailable(_) => "-"
+    }
+}
+
+pub fn battery_tooltip(b: BatteryUi) -> str {
+    match b {
+        .Reading(reading) => "Battery ${reading.percent}%, ${reading.power.label()}"
+        .Unavailable(reason) => "Battery level unavailable: ${reason}"
+    }
+}
+
+pub fn battery_fill_percent(b: BatteryUi) -> Option<u8> {
+    match b {
+        .Reading(reading) => .Some(if reading.percent > 100u8 { 100u8 } else { reading.percent })
+        .Unavailable(_) => .None
+    }
+}
+
+pub const BATTERY_CHIP_HEIGHT: f32 = 32.0
+pub const BATTERY_ICON_SIZE: f32 = 22.0
+pub const BATTERY_ICON_STROKE: f32 = 2.0
+pub const BATTERY_CHIP_PAD_X: f32 = 12.0
+pub const BATTERY_ICON_GAP: f32 = 8.0
+
+pub fn battery_chip_width(text_width: f32) -> f32 {
+    BATTERY_CHIP_PAD_X + BATTERY_ICON_SIZE + BATTERY_ICON_GAP + text_width + BATTERY_CHIP_PAD_X
+}
+
+/// Compact chip label at `available_width`, falling back to the short form.
+/// Text width is estimated as `char_width` per character (8 px in tests).
+pub fn battery_chip_label_px(b: BatteryUi, available_width: f32, char_width: f32) -> Option<str> {
+    let full = battery_chip_text(b)
+    let full_w = battery_chip_width(full.char_count().to_f32() * char_width)
+    if full_w <= available_width {
+        return .Some(full)
+    }
+    let short = battery_short_text(b)
+    if short != full {
+        let short_w = battery_chip_width(short.char_count().to_f32() * char_width)
+        if short_w <= available_width {
+            return .Some(short)
+        }
+    }
+    .None
+}
+
+/// Compact charging chips swap the battery glyph for a bolt.
+pub fn battery_chip_uses_bolt(b: BatteryUi, label: str) -> bool {
+    match b {
+        .Reading(reading) => reading.power == .Charging && label != battery_chip_text(b)
+        .Unavailable(_) => false
+    }
+}
+
+/// 0 = error (<=15%), 1 = warning (<=30%), 2 = success, 3 = unavailable.
+pub fn battery_charge_severity(b: BatteryUi) -> u8 {
+    match b {
+        .Reading(reading) => {
+            if reading.percent <= 15u8 { 0u8 }
+            else if reading.percent <= 30u8 { 1u8 }
+            else { 2u8 }
+        }
+        .Unavailable(_) => 3u8
+    }
+}
+
+pub fn battery_charge_tone(p: Palette, b: BatteryUi) -> Tone {
+    match battery_charge_severity(b) {
+        0u8 => p.error
+        1u8 => p.warning
+        2u8 => p.success
+        _ => p.text_muted
+    }
+}
+
+/// Adopt a link reported by a freshly opened session; a different link drops
+/// the previous link's battery reading.
+pub fn adopt_link(
+    link: Option<m725.device.LinkKind>,
+    battery: Option<BatteryUi>,
+    kind: m725.device.LinkKind,
+) -> (Option<m725.device.LinkKind>, Option<BatteryUi>) {
+    let keep = match link {
+        .Some(previous) => previous == kind
+        .None => false
+    }
+    if keep {
+        (.Some(kind), battery.clone())
+    } else {
+        (.Some(kind), .None)
+    }
+}
+
+// Apply feedback.
+
+@derive(Copy, Eq)
+pub enum CalloutKind { Info, Success, Warning, Error }
+
+pub fn apply_warning_is_benign(warning: str) -> bool {
+    std.text.contains(std.text.lower(warning), "write-template")
+}
+
+pub fn compact_apply_feedback(report: ApplyReport) -> (CalloutKind, Vec<str>) {
+    let detail: Vec<str> = []
+    if report.settings_applied {
+        detail.push("Settings were written and read back from the mouse.".clone())
+    }
+    if report.keymap_applied && report.keymap_verdict is .Some(.Exact) {
+        detail.push("Button map was written and read back.".clone())
+    }
+    match report.macro_uploaded {
+        .Some(bytes) => detail.push("Macro list uploaded (${bytes} bytes).")
+        .None => ()
+    }
+    let warn = false
+    for w in report.warnings {
+        if !apply_warning_is_benign(w) { warn = true }
+        detail.push(w.clone())
+    }
+    let kind = if warn { CalloutKind.Warning } else { CalloutKind.Success }
+    (kind, detail)
+}
+
+// Code display, overview data and button rows.
+
+pub fn code_display_or_unknown(code: u32) -> str {
+    if code == 0u32 {
+        "Unassigned"
+    } else if m725.protocol.decode_key_action(code) is .Some(_) {
+        m725.gui.key_action_display(code)
+    } else {
+        let hex = std.text.fmt_hex_u64_upper(code.to_u64(), 6)
+        "0x${hex} (unknown)"
+    }
+}
+
+pub fn code_display_with_library(code: u32, library: [m725.protocol.Macro]) -> str {
+    if code == 0u32 {
+        return "Unassigned"
+    }
+    match m725.protocol.macro_ref_display(code, library) {
+        .Some(display) => display
+        .None => code_display_or_unknown(code)
+    }
+}
+
+pub const OVERVIEW_PRIMARY_NAMES: [str; 6] = ["Left", "Middle", "Right", "Forward", "Back", "DPI"]
+pub const BUTTON_RECORD_COUNT: u64 = 6
+
+pub struct OverviewCallout {
+    pub name: str
+    pub action: str
+}
+
+pub struct OverviewData {
+    pub active_stage: u64
+    pub active_dpi: Option<u32>
+    pub active_rgb: Option<[u8; 3]>
+    pub polling_hz: Option<u16>
+    pub debounce_ms: Option<u16>
+    pub callouts: Vec<OverviewCallout>
+    pub assigned_primary: u64
+    pub backup_count: u64
+    pub profile_count: u64
+}
+
+pub fn overview_data(
+    d: Draft,
+    library: [m725.protocol.Macro],
+    backups: [BackupEntry],
+    profiles: [ProfileEntry],
+) -> OverviewData {
+    let active_stage = d.active_preset_index().to_u64()
+    let active_dpi: Option<u32> = .None
+    let active_rgb: Option<[u8; 3]> = .None
+    if active_stage < m725.protocol.PRESET_COUNT {
+        match d.preset(active_stage) {
+            .Ok(preset) => {
+                active_dpi = preset.dpi
+                active_rgb = .Some(preset.rgb)
+            }
+            .Err(_) => {}
+        }
+    }
+    let callouts: Vec<OverviewCallout> = []
+    let assigned_primary = 0u64
+    let keymap = d.keymap()
+    for record in 0..BUTTON_RECORD_COUNT {
+        let code = keymap.code(record) catch { _ => 0u32 }
+        callouts.push(OverviewCallout {
+            name: OVERVIEW_PRIMARY_NAMES[record].clone()
+            action: code_display_with_library(code, library)
+        })
+        if code != 0u32 { assigned_primary += 1u64 }
+    }
+    let backup_count = 0u64
+    for entry in backups {
+        if entry.readable { backup_count += 1u64 }
+    }
+    let profile_count = 0u64
+    for entry in profiles {
+        if entry.readable { profile_count += 1u64 }
+    }
+    let polling_hz: Option<u16> = match d.polling() {
+        .Some(rate) => .Some(rate.hz())
+        .None => .None
+    }
+    let debounce_ms: Option<u16> = match d.debounce() {
+        .Some(debounce) => .Some(debounce.ms())
+        .None => .None
+    }
+    OverviewData {
+        active_stage, active_dpi, active_rgb, polling_hz, debounce_ms,
+        callouts, assigned_primary, backup_count, profile_count
+    }
+}
+
+pub fn overview_active_value(data: OverviewData) -> str {
+    match data.active_dpi {
+        .Some(dpi) => "${format_thousands(dpi)} DPI"
+        .None => "Unknown".clone()
+    }
+}
+
+pub fn overview_active_caption(data: OverviewData) -> str {
+    match data.active_rgb {
+        .Some(rgb) => match data.active_dpi {
+            .Some(_) => "Dpi${data.active_stage + 1u64} \u{00B7} ${rgb_hex(rgb)}"
+            .None => "Stage unavailable".clone()
+        }
+        .None => "Stage unavailable".clone()
+    }
+}
+
+pub fn overview_polling_value(data: OverviewData) -> str {
+    match data.polling_hz {
+        .Some(hz) => "${format_thousands(hz.to_u32())} Hz"
+        .None => "Unknown".clone()
+    }
+}
+
+pub fn overview_polling_caption(data: OverviewData) -> str {
+    match data.debounce_ms {
+        .Some(ms) => "${ms} ms debounce"
+        .None => "Debounce unknown".clone()
+    }
+}
+
+pub fn button_records(
+    keymap: m725.protocol.KeyMapBlock,
+    previous: m725.protocol.KeyMapBlock,
+) -> Vec<u64> {
+    let records: Vec<u64> = []
+    for record in 0..BUTTON_RECORD_COUNT {
+        records.push(record)
+    }
+    for record in 8..m725.protocol.KEYMAP_RECORDS {
+        let code = keymap.code(record) catch { _ => 0u32 }
+        let prev = previous.code(record) catch { _ => 0u32 }
+        if code != 0u32 || prev != 0u32 {
+            records.push(record)
+        }
+    }
+    records
+}
+
+@derive(Eq)
+pub enum ActionChoice {
+    Action(m725.protocol.KeyAction)
+    Fire
+    Keyboard
+    Macro(u64)
+}
+
+pub fn action_selected_label(code: u32) -> str {
+    if code == 0u32 { return "Unassigned" }
+    key_action_display(code)
+}
+
+pub fn action_selected_label_with_library(code: u32, library: [m725.protocol.Macro]) -> str {
+    if code == 0u32 { return "Unassigned" }
+    m725.gui.key_action_display_with_library(code, library)
+}
+
+pub fn action_choice_label(c: ActionChoice, library: [m725.protocol.Macro]) -> str {
+    match c {
+        .Action(action) => m725.protocol.action_display(action)
+        .Fire => "Fire".clone()
+        .Keyboard => "Keyboard".clone()
+        .Macro(index) => {
+            if index < library.len() {
+                library[index].name.clone()
+            } else {
+                "Macro #${index + 1u64}"
+            }
+        }
+    }
+}
+
+pub fn action_choice_is_selected(c: ActionChoice, decoded: Option<m725.protocol.KeyAction>) -> bool {
+    match c {
+        .Action(action) => match decoded {
+            .Some(current) => action == current
+            .None => false
+        }
+        .Fire => match decoded {
+            .Some(.Fire { .. }) => true
+            _ => false
+        }
+        .Keyboard => match decoded {
+            .Some(.Keyboard { .. }) => true
+            _ => false
+        }
+        .Macro(_) => false
+    }
+}
+
+pub fn action_choice_is_selected_for_code(
+    c: ActionChoice,
+    code: u32,
+    library: [m725.protocol.Macro],
+) -> bool {
+    match c {
+        .Macro(index) => match m725.protocol.decode_macro_ref(code) {
+            .Some(reference) => reference.index.to_u64() == index
+            .None => false
+        }
+        other => action_choice_is_selected(other, m725.protocol.decode_key_action(code))
+    }
+}
+
+pub fn resolve_choice(
+    c: ActionChoice,
+    decoded: Option<m725.protocol.KeyAction>,
+) -> m725.protocol.KeyAction {
+    match c {
+        .Action(action) => action.clone()
+        .Fire => match decoded {
+            .Some(.Fire { interval_ms, count }) => m725.protocol.KeyAction.Fire { interval_ms, count }
+            _ => m725.protocol.KeyAction.Fire { interval_ms: 50u8, count: 2u8 }
+        }
+        .Keyboard => match decoded {
+            .Some(.Keyboard { modifiers, key }) => m725.protocol.KeyAction.Keyboard { modifiers, key: key.clone() }
+            _ => {
+                let modifiers = m725.protocol.KeyboardModifiers.from_bits(0u8) ?? m725.protocol.MOD_CTRL
+                let key = m725.protocol.keyboard_key_by_name("a") ?? m725.protocol.KEYBOARD_KEYS[0]
+                m725.protocol.KeyAction.Keyboard { modifiers, key }
+            }
+        }
+        .Macro(_) => m725.protocol.KeyAction.Fire { interval_ms: 50u8, count: 2u8 }
+    }
+}
+
+fn fixed_choice(a: m725.protocol.FixedAction) -> ActionChoice {
+    ActionChoice.Action(m725.protocol.KeyAction.Fixed(a))
+}
+
+pub fn action_groups_with_library(library: [m725.protocol.Macro]) -> Vec<(str, Vec<ActionChoice>)> {
+    let groups: Vec<(str, Vec<ActionChoice>)> = []
+    let mouse: Vec<ActionChoice> = [
+        fixed_choice(.LeftClick), fixed_choice(.MiddleClick), fixed_choice(.RightClick),
+        fixed_choice(.Back), fixed_choice(.Forward), fixed_choice(.DpiPlus),
+        fixed_choice(.DpiMinus), fixed_choice(.DpiCycle),
+    ]
+    groups.push(("Mouse & DPI", mouse))
+    let fire: Vec<ActionChoice> = [ActionChoice.Fire]
+    groups.push(("Fire keys", fire))
+    let keyboard: Vec<ActionChoice> = [ActionChoice.Keyboard]
+    groups.push(("Keyboard", keyboard))
+    let multimedia: Vec<ActionChoice> = [
+        fixed_choice(.OpenPlayer), fixed_choice(.PlayPause), fixed_choice(.Stop),
+        fixed_choice(.PreTrack), fixed_choice(.NextTrack), fixed_choice(.VolumeMinus),
+        fixed_choice(.VolumePlus), fixed_choice(.Mute), fixed_choice(.WwwHome),
+        fixed_choice(.WwwRefresh), fixed_choice(.WwwStop), fixed_choice(.WwwBack),
+        fixed_choice(.WwwForward), fixed_choice(.WwwFavorites), fixed_choice(.WwwSearch),
+        fixed_choice(.MyComputer), fixed_choice(.Calculator), fixed_choice(.Email),
+    ]
+    groups.push(("Multimedia", multimedia))
+    let system: Vec<ActionChoice> = [
+        fixed_choice(.Sleep), fixed_choice(.WakeUp), fixed_choice(.Power),
+    ]
+    groups.push(("System Function", system))
+    let office: Vec<ActionChoice> = [
+        fixed_choice(.Open), fixed_choice(.New), fixed_choice(.Undo), fixed_choice(.Save),
+        fixed_choice(.Copy), fixed_choice(.Cut), fixed_choice(.Paste), fixed_choice(.Find),
+        fixed_choice(.SelectAll), fixed_choice(.ZoomOut), fixed_choice(.ZoomIn),
+    ]
+    groups.push(("Office Key", office))
+    let macros: Vec<ActionChoice> = []
+    for index in 0..library.len() {
+        macros.push(ActionChoice.Macro(index))
+    }
+    groups.push(("Macro", macros))
+    groups
+}
+
+pub fn keyboard_key_group_index(usage: u8) -> u64 {
+    if usage >= 0x04u8 && usage <= 0x1Du8 { 0u64 }
+    else if usage >= 0x1Eu8 && usage <= 0x27u8 { 1u64 }
+    else if usage >= 0x28u8 && usage <= 0x39u8 { 2u64 }
+    else if usage >= 0x3Au8 && usage <= 0x53u8 { 3u64 }
+    else if usage >= 0x54u8 && usage <= 0x63u8 { 4u64 }
+    else { 5u64 }
+}
+
+pub fn keyboard_key_groups() -> Vec<(str, Vec<m725.protocol.KeyboardKey>)> {
+    let letters: Vec<m725.protocol.KeyboardKey> = []
+    let digits: Vec<m725.protocol.KeyboardKey> = []
+    let editing: Vec<m725.protocol.KeyboardKey> = []
+    let function: Vec<m725.protocol.KeyboardKey> = []
+    let numpad: Vec<m725.protocol.KeyboardKey> = []
+    let extra: Vec<m725.protocol.KeyboardKey> = []
+    for i in 0..m725.protocol.KEYBOARD_KEYS.len() {
+        let source = m725.protocol.KEYBOARD_KEYS[i]
+        let key = m725.protocol.KeyboardKey {
+            usage: source.usage,
+            name: source.name.clone(),
+            label: source.label.clone(),
+        }
+        match keyboard_key_group_index(key.usage) {
+            0u64 => letters.push(key)
+            1u64 => digits.push(key)
+            2u64 => editing.push(key)
+            3u64 => function.push(key)
+            4u64 => numpad.push(key)
+            _ => extra.push(key)
+        }
+    }
+    let groups: Vec<(str, Vec<m725.protocol.KeyboardKey>)> = []
+    groups.push(("Letters A-Z", letters))
+    groups.push(("Digits 0-9", digits))
+    groups.push(("Editing & symbols", editing))
+    groups.push(("Function & navigation", function))
+    groups.push(("Number pad", numpad))
+    groups.push(("International & extra", extra))
+    groups
+}
+
+pub fn pending_counts(d: Draft) -> [u64; 7] {
+    let empty: Vec<m725.protocol.Macro> = []
+    pending_counts_with_library(d, empty, empty)
+}
+
+pub fn pending_counts_with_library(
+    d: Draft,
+    library: [m725.protocol.Macro],
+    applied_library: [m725.protocol.Macro],
+) -> [u64; 7] {
+    let preset_fields = 0u64
+    for index in 0..m725.protocol.PRESET_COUNT {
+        let preset = d.preset(index) catch { _ => continue }
+        let base = d.base_preset(index) catch { _ => continue }
+        if preset.enabled_raw != base.enabled_raw { preset_fields += 1u64 }
+        if preset.dpi_encoded != base.dpi_encoded { preset_fields += 1u64 }
+        if preset.rgb != base.rgb { preset_fields += 1u64 }
+    }
+    if d.active_preset_index() != d.base_active_preset_index() {
+        preset_fields += 1u64
+    }
+    let review = d.review_with_library(library)
+    let settings_total = 0u64
+    let buttons = 0u64
+    for change in review.changes {
+        match change.area {
+            .Settings => settings_total += 1u64
+            .Buttons => buttons += 1u64
+        }
+    }
+    let presets = if preset_fields < settings_total { preset_fields } else { settings_total }
+    let performance = settings_total - presets
+    let macros = if d.macro_upload_pending(library, applied_library) { 1u64 } else { 0u64 }
+    [0u64, presets, performance, buttons, macros, 0u64, 0u64]
+}
+
+pub fn macro_release_same_variant(a: m725.protocol.MacroRelease, b: m725.protocol.MacroRelease) -> bool {
+    match (a, b) {
+        (.Regular, .Regular) => true
+        (.ReleaseStop, .ReleaseStop) => true
+        (.PressDown, .PressDown) => true
+        (.ReleaseImmediately, .ReleaseImmediately) => true
+        (.Repeat(_), .Repeat(_)) => true
+        _ => false
+    }
+}
+
+pub fn macro_release_combo_label(release: m725.protocol.MacroRelease) -> str {
+    match release {
+        .Repeat(_) => "Stop after the specified number of times".clone()
+        other => other.label()
+    }
+}
+
+pub fn macro_editor_event_label(event: m725.protocol.MacroEvent) -> str {
+    if event.code == m725.protocol.MACRO_EVENT_KEYBOARD {
+        match event.button {
+            0xE0u8 => return "Ctrl".clone()
+            0xE1u8 => return "Shift".clone()
+            0xE2u8 => return "Alt".clone()
+            0xE3u8 => return "Win".clone()
+            _ => {}
+        }
+    }
+    m725.protocol.macro_event_label(event)
+}
+
+pub fn macro_key_choice_groups() -> Vec<(str, Vec<(u8, u8, str)>)> {
+    let groups: Vec<(str, Vec<(u8, u8, str)>)> = []
+    let mouse: Vec<(u8, u8, str)> = [
+        (m725.protocol.MACRO_EVENT_MOUSE, 1u8, "Mouse Left".clone()),
+        (m725.protocol.MACRO_EVENT_MOUSE, 2u8, "Mouse Right".clone()),
+        (m725.protocol.MACRO_EVENT_MOUSE, 3u8, "Mouse Middle".clone()),
+    ]
+    groups.push(("Mouse buttons", mouse))
+    let mods: Vec<(u8, u8, str)> = [
+        (m725.protocol.MACRO_EVENT_KEYBOARD, 0xE0u8, "Ctrl".clone()),
+        (m725.protocol.MACRO_EVENT_KEYBOARD, 0xE1u8, "Shift".clone()),
+        (m725.protocol.MACRO_EVENT_KEYBOARD, 0xE2u8, "Alt".clone()),
+        (m725.protocol.MACRO_EVENT_KEYBOARD, 0xE3u8, "Win".clone()),
+    ]
+    groups.push(("Modifiers", mods))
+    let keyboard_groups = keyboard_key_groups()
+    for i in 0..keyboard_groups.len() {
+        let title = keyboard_groups[i].0.clone()
+        let items: Vec<(u8, u8, str)> = []
+        for j in 0..keyboard_groups[i].1.len() {
+            let key = keyboard_groups[i].1[j]
+            items.push((m725.protocol.MACRO_EVENT_KEYBOARD, key.usage, key.label.clone()))
+        }
+        groups.push((title, items))
+    }
+    groups
+}
+
+pub fn macro_editor_candidate(
+    library: [m725.protocol.Macro],
+    editor_new: bool,
+    selected: Option<u64>,
+    events: Vec<m725.protocol.MacroEvent>,
+) -> Option<Vec<m725.protocol.Macro>> {
+    let lib: Vec<m725.protocol.Macro> = []
+    for i in 0..library.len() {
+        lib.push(library[i].clone())
+    }
+    if editor_new || selected.is_none() {
+        if lib.len() >= MACRO_MAX_COUNT {
+            return .None
+        }
+        lib.push(m725.protocol.Macro {
+            guid: "".clone()
+            name: "".clone()
+            events: events.clone()
+        })
+    } else {
+        match selected {
+            .Some(index) => {
+                if index >= lib.len() {
+                    return .None
+                }
+                lib[index].events = events.clone()
+            }
+            .None => {}
+        }
+    }
+    .Some(lib)
+}
+
+pub fn recorder_events_fit(
+    library: [m725.protocol.Macro],
+    editor_new: bool,
+    selected: Option<u64>,
+    events: Vec<m725.protocol.MacroEvent>,
+) -> bool {
+    let lib = match macro_editor_candidate(library, editor_new, selected, events) {
+        .Some(l) => l
+        .None => return false
+    }
+    let payload = m725.protocol.build_macro_payload(lib) catch { _ => return false }
+    payload.len() >= 0u64
+}
+
+pub fn macro_editor_payload_error(
+    library: [m725.protocol.Macro],
+    editor_new: bool,
+    selected: Option<u64>,
+    events: Vec<m725.protocol.MacroEvent>,
+) -> Option<str> {
+    if (editor_new || selected.is_none()) && library.len() >= MACRO_MAX_COUNT {
+        return .Some("The library already has ${MACRO_MAX_COUNT} macros; delete one before adding another.")
+    }
+    let lib = match macro_editor_candidate(library, editor_new, selected, events) {
+        .Some(l) => l
+        .None => return .None
+    }
+    let _payload = m725.protocol.build_macro_payload(lib) catch {
+        e => return .Some("The macro list cannot be uploaded: ${e.message()}")
+    }
+    .None
+}
+
+pub struct RecorderState {
+    pub last_event_elapsed_ms: f64 = 0.0
+    pub events: Vec<m725.protocol.MacroEvent> = []
+    pub ignored_hint: Option<str> = .None
+    pub cap_reached: bool = false
+    pub mouse_down: [bool; 3] = [false, false, false]
+}
+
+pub fn recorder_state_new() -> RecorderState { RecorderState {} }
+
+pub fn recorder_push_event(
+    mut rec: RecorderState,
+    library: [m725.protocol.Macro],
+    editor_new: bool,
+    selected: Option<u64>,
+    editor_events: Vec<m725.protocol.MacroEvent>,
+    code: u8,
+    button: u8,
+    down: bool,
+    elapsed_ms: f64,
+) -> bool {
+    if rec.cap_reached { return false }
+    let delta = elapsed_ms - rec.last_event_elapsed_ms
+    let rounded = std.f64.round(delta)
+    let clamped = if rounded < 0.0 { 0.0 } else if rounded > 65535.0 { 65535.0 } else { rounded }
+    let delay = clamped.to_u16()
+    let event = m725.protocol.MacroEvent { delay_ms: delay, code, button, down }
+    let candidate: Vec<m725.protocol.MacroEvent> = []
+    for i in 0..editor_events.len() {
+        candidate.push(editor_events[i])
+    }
+    for i in 0..rec.events.len() {
+        candidate.push(rec.events[i])
+    }
+    candidate.push(event)
+    if !recorder_events_fit(library, editor_new, selected, candidate) {
+        rec.cap_reached = true
+        return false
+    }
+    rec.events.push(event)
+    rec.last_event_elapsed_ms = elapsed_ms
+    true
+}
+
+pub fn can_save_profile(has_snapshot: bool, busy: bool, pending: bool) -> bool {
+    has_snapshot && !busy && !pending
+}
+
+pub fn copy_name_suggestion(name: str) -> str {
+    let suffix = " copy"
+    let budget = PROFILE_MAX_NAME_CHARS - 5u64
+    let base = ""
+    let taken = 0u64
+    for ch: u32 in std.text.trim(name).chars() {
+        if taken >= budget { break }
+        base.push(std.text.from_scalar(ch))
+        taken += 1u64
+    }
+    let trimmed = std.text.trim_end(base)
+    let stem = if std.text.trim(trimmed).len() == 0 { "Profile".clone() } else { trimmed }
+    "${stem}${suffix}"
+}
+
+pub fn profile_restore_label(name: str) -> str {
+    "Profile \"${name}\""
+}
+
+pub fn polling_title(rate: m725.protocol.PollingRate) -> str {
+    "${format_thousands(rate.hz().to_u32())} Hz"
+}
+
+pub fn sleep_option_text(option: m725.protocol.SleepOption) -> str {
+    "${option.minutes} min"
+}
+
+pub fn sleep_selected_text(field: m725.protocol.SleepField, raw: u8) -> str {
+    let options = m725.protocol.sleep_options(field)
+    for i in 0..options.len() {
+        if options[i].minutes == raw {
+            return sleep_option_text(options[i])
+        }
+    }
+    "Unlisted value ${raw} min (preserved)"
+}
+
+pub fn parse_size(value: str) -> Option<(f32, f32)> {
+    let trimmed = std.text.trim(value)
+    let pair = std.text.split_once(trimmed, "x") catch {
+        _ => std.text.split_once(trimmed, "X") catch { _ => return .None }
+    }
+    let w = std.num.parse_f32(std.text.trim(pair.before)) catch { _ => return .None }
+    let h = std.num.parse_f32(std.text.trim(pair.after)) catch { _ => return .None }
+    if w >= 640.0 && w <= 3840.0 && h >= 480.0 && h <= 2160.0 {
+        .Some((w, h))
+    } else {
+        .None
+    }
+}
+
+pub fn parse_scale(value: str) -> Option<f32> {
+    let scale = std.num.parse_f32(std.text.trim(value)) catch { _ => return .None }
+    if scale >= 0.5 && scale <= 3.0 { .Some(scale) } else { .None }
+}
+
+pub fn about_layout(width: f32) -> (f32, f32) {
+    let raw = width * 0.34
+    let dev_w = if raw < 232.0 { 232.0 } else if raw > 300.0 { 300.0 } else { raw }
+    (width - dev_w - SPACE_4, dev_w)
+}
+
+pub fn developer_monogram(name: str) -> str {
+    for c: u32 in name.chars() {
+        if std.text.is_alphanumeric(std.text.Char(c)) {
+            return std.text.upper(std.text.from_scalar(c))
+        }
+    }
+    "?".clone()
+}
+
+// END_APP_LOGIC

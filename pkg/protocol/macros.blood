@@ -1,0 +1,315 @@
+namespace m725.protocol
+
+// Macro list payload builder and key-map macro reference codec.
+
+pub const MACRO_PAYLOAD_MAGIC: u16 = 0x55AA
+pub const MACRO_HEADER_LEN: u64 = 16
+pub const MACRO_PAYLOAD_MAX: u64 = 512
+pub const MACRO_EVENT_KEYBOARD: u8 = 10
+pub const MACRO_EVENT_MOUSE: u8 = 1
+pub const MACRO_EVENT_DOWN_BIT: u8 = 0x80
+
+pub const MACRO_MODIFIER_KEYS: [KeyboardKey; 8] = [
+    KeyboardKey { usage: 0xE0, name: "left-ctrl", label: "Left Ctrl" },
+    KeyboardKey { usage: 0xE1, name: "left-shift", label: "Left Shift" },
+    KeyboardKey { usage: 0xE2, name: "left-alt", label: "Left Alt" },
+    KeyboardKey { usage: 0xE3, name: "left-win", label: "Left Win" },
+    KeyboardKey { usage: 0xE4, name: "right-ctrl", label: "Right Ctrl" },
+    KeyboardKey { usage: 0xE5, name: "right-shift", label: "Right Shift" },
+    KeyboardKey { usage: 0xE6, name: "right-alt", label: "Right Alt" },
+    KeyboardKey { usage: 0xE7, name: "right-win", label: "Right Win" }
+]
+
+@derive(Copy, Eq)
+pub struct MacroEvent {
+    pub delay_ms: u16
+    pub code: u8
+    pub button: u8
+    pub down: bool
+}
+
+pub fn MacroEvent.key(delay_ms: u16, usage: u8, down: bool) -> MacroEvent {
+    MacroEvent { delay_ms, code: MACRO_EVENT_KEYBOARD, button: usage, down }
+}
+
+pub fn MacroEvent.mouse(delay_ms: u16, button: u8, down: bool) -> MacroEvent {
+    MacroEvent { delay_ms, code: MACRO_EVENT_MOUSE, button, down }
+}
+
+pub fn MacroEvent.wire_type(e: MacroEvent) -> u8 {
+    if e.down {
+        e.code | MACRO_EVENT_DOWN_BIT
+    } else {
+        e.code
+    }
+}
+
+@derive(Eq)
+pub struct Macro {
+    pub guid: str
+    pub name: str
+    pub events: Vec<MacroEvent>
+}
+
+@derive(Copy, Eq, Show)
+pub enum MacroRelease {
+    Regular
+    ReleaseStop
+    PressDown
+    ReleaseImmediately
+    Repeat(u8)
+}
+
+pub const MACRO_RELEASES: [MacroRelease; 5] = [
+    .Regular, .ReleaseStop, .PressDown, .ReleaseImmediately, .Repeat(1)
+]
+
+pub fn MacroRelease.label(r: MacroRelease) -> str {
+    match r {
+        .Regular => "Regular"
+        .ReleaseStop => "Release Stop"
+        .PressDown => "Press Down"
+        .ReleaseImmediately => "Release Immediately"
+        .Repeat(n) => if n == 1 { "Stop after the specified number of times" } else { "Stop after ${n} times" }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct MacroRef {
+    pub index: u8
+    pub release: MacroRelease
+}
+
+@derive(Copy, Eq, Show)
+pub enum MacroError {
+    NoMacros
+    TooManyMacros { count: u64, max: u64 }
+    EmptyMacro { index: u64 }
+    PayloadTooLarge { size: u64, max: u64 }
+    InvalidEventType { macro_index: u64, event_index: u64, code: u8 }
+    InvalidMouseButton { macro_index: u64, event_index: u64, button: u8 }
+    UnsupportedKey { macro_index: u64, event_index: u64, usage: u8 }
+    InvalidRepeatCount { count: u8 }
+}
+
+pub fn MacroError.message(e: MacroError) -> str {
+    match e {
+        .NoMacros => "the macro list is empty (sending an empty list was never captured)"
+        .TooManyMacros { count, max } => "too many macros (${count}); at most ${max} can be assigned an index"
+        .EmptyMacro { index } => "macro #${index + 1} has no steps; a macro needs at least one step"
+        .PayloadTooLarge { size, max } => "macro list payload would be ${size} bytes, over the ${max}-byte safety limit"
+        .InvalidEventType { macro_index, event_index, code } => "macro #${macro_index + 1} step ${event_index + 1} has unsupported type ${code} (expected 10 for a key or 1 for a mouse button)"
+        .InvalidMouseButton { macro_index, event_index, button } => "macro #${macro_index + 1} step ${event_index + 1} has unsupported mouse button ${button} (expected 1..=3)"
+        .UnsupportedKey { macro_index, event_index, usage } => "macro #${macro_index + 1} step ${event_index + 1} uses keyboard usage 0x${hex2(usage)}, which is not in the supported table"
+        .InvalidRepeatCount { count } => "repeat count must be 1..=255 (got ${count})"
+    }
+}
+
+pub fn macro_key_label(usage: u8) -> Option<str> {
+    for key in KEYBOARD_KEYS {
+        if key.usage == usage {
+            return .Some(key.label.clone())
+        }
+    }
+    for key in MACRO_MODIFIER_KEYS {
+        if key.usage == usage {
+            return .Some(key.label.clone())
+        }
+    }
+    .None
+}
+
+pub fn macro_mouse_button_label(button: u8) -> Option<str> {
+    match button {
+        1 => .Some("Left")
+        2 => .Some("Right")
+        3 => .Some("Middle")
+        _ => .None
+    }
+}
+
+pub fn macro_event_label(event: MacroEvent) -> str {
+    match event.code {
+        MACRO_EVENT_KEYBOARD => match macro_key_label(event.button) {
+            .Some(label) => label
+            .None => "Key 0x${hex2(event.button)}"
+        }
+        MACRO_EVENT_MOUSE => match macro_mouse_button_label(event.button) {
+            .Some(b) => "Mouse ${b}"
+            .None => "Mouse button ${event.button}"
+        }
+        code => "Type ${code} #${event.button}"
+    }
+}
+
+pub fn macro_event_support(event: MacroEvent) -> Support {
+    if event.code == MACRO_EVENT_KEYBOARD && event.button >= 0x04 && event.button <= 0x06 {
+        return .Confirmed
+    }
+    if event.code == MACRO_EVENT_MOUSE && (event.button == 1 || event.button == 2) {
+        return .Confirmed
+    }
+    .Experimental
+}
+
+pub fn validate_macro_event(event: MacroEvent) -> () fails { TextError } {
+    match event.code {
+        MACRO_EVENT_KEYBOARD => {
+            if macro_key_label(event.button).is_none() {
+                fail text_err("unsupported keyboard usage 0x${hex2(event.button)} (expected a curated key or modifier usage)")
+            }
+        }
+        MACRO_EVENT_MOUSE => {
+            if macro_mouse_button_label(event.button).is_none() {
+                fail text_err("unsupported mouse button ${event.button} (expected 1=Left, 2=Right or 3=Middle)")
+            }
+        }
+        code => fail text_err("unsupported event Type ${code} (expected 10 for a key or 1 for a mouse button)")
+    }
+}
+
+pub fn macro_list_needs_experimental(macros: [Macro]) -> bool {
+    for m in macros {
+        for e in m.events {
+            if macro_event_support(e) == .Experimental {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn validate_event(macro_index: u64, event_index: u64, event: MacroEvent) -> () fails { MacroError } {
+    match event.code {
+        MACRO_EVENT_KEYBOARD => {
+            if macro_key_label(event.button).is_none() {
+                fail .UnsupportedKey { macro_index, event_index, usage: event.button }
+            }
+        }
+        MACRO_EVENT_MOUSE => {
+            if macro_mouse_button_label(event.button).is_none() {
+                fail .InvalidMouseButton { macro_index, event_index, button: event.button }
+            }
+        }
+        code => fail .InvalidEventType { macro_index, event_index, code }
+    }
+}
+
+pub fn build_macro_payload(macros: [Macro]) -> Vec<u8> fails { MacroError } {
+    if macros.len() == 0 {
+        fail .NoMacros
+    }
+    if macros.len() > 255 {
+        fail .TooManyMacros { count: macros.len(), max: 255 }
+    }
+    let total_events: u64 = 0
+    let mi: u64 = 0
+    for m in macros {
+        if m.events.len() == 0 {
+            fail .EmptyMacro { index: mi }
+        }
+        let ei: u64 = 0
+        for event in m.events {
+            validate_event(mi, ei, event)?
+            ei = ei + 1
+        }
+        total_events = total_events + m.events.len()
+        mi = mi + 1
+    }
+    let size = MACRO_HEADER_LEN + 6 * macros.len() + 4 * total_events
+    if size > MACRO_PAYLOAD_MAX {
+        fail .PayloadTooLarge { size, max: MACRO_PAYLOAD_MAX }
+    }
+    let out: Vec<u8> = []
+    out.push(0xAA)
+    out.push(0x55)
+    out.push_u16_le(size.to_u16())
+    out.push_u16_le(macros.len().to_u16())
+    for _ in 0..10 {
+        out.push(0u8)
+    }
+    let offset: u64 = MACRO_HEADER_LEN + 2 * macros.len()
+    for m in macros {
+        out.push_u16_le(offset.to_u16())
+        offset = offset + 4 + 4 * m.events.len()
+    }
+    for m in macros {
+        out.push_u16_le(m.events.len().to_u16())
+        out.push(0u8)
+        out.push(0u8)
+        for event in m.events {
+            out.push_u16_le(event.delay_ms)
+            out.push(event.wire_type())
+            out.push(event.button)
+        }
+    }
+    out
+}
+
+pub fn encode_macro_ref(reference: MacroRef) -> u32 fails { MacroError } {
+    let index = reference.index.to_u32() << 8
+    match reference.release {
+        .Regular => 0x700000 | index
+        .ReleaseStop => 0x700000 | index | 0x01
+        .PressDown => 0x700000 | index | 0x02
+        .ReleaseImmediately => 0x700000 | index | 0x03
+        .Repeat(count) => {
+            if count == 0 {
+                fail .InvalidRepeatCount { count }
+            }
+            0x710000 | index | count.to_u32()
+        }
+    }
+}
+
+pub fn decode_macro_ref(code: u32) -> Option<MacroRef> {
+    if code > 0x00FF_FFFF {
+        return .None
+    }
+    let opcode = (code >> 16).to_u8()
+    let index = ((code >> 8) & 0xFF).to_u8()
+    let last = (code & 0xFF).to_u8()
+    match (opcode, last) {
+        (0x70, 0x00) => .Some(MacroRef { index, release: .Regular })
+        (0x70, 0x01) => .Some(MacroRef { index, release: .ReleaseStop })
+        (0x70, 0x02) => .Some(MacroRef { index, release: .PressDown })
+        (0x70, 0x03) => .Some(MacroRef { index, release: .ReleaseImmediately })
+        (0x71, n) => if n >= 1 { .Some(MacroRef { index, release: .Repeat(n) }) } else { .None }
+        _ => .None
+    }
+}
+
+pub fn is_unsupported_macro_code(code: u32) -> bool {
+    if code > 0x00FF_FFFF {
+        return false
+    }
+    let opcode = (code >> 16).to_u8()
+    (opcode == 0x70 || opcode == 0x71) && decode_macro_ref(code).is_none()
+}
+
+pub fn macro_release_short_label(release: MacroRelease) -> str {
+    match release {
+        .Regular => "Regular"
+        .ReleaseStop => "Release Stop"
+        .PressDown => "Press Down"
+        .ReleaseImmediately => "Release Immediately"
+        .Repeat(n) => "${n} times"
+    }
+}
+
+pub fn macro_ref_display(code: u32, library: [Macro]) -> Option<str> {
+    let reference = decode_macro_ref(code) ?? return .None
+    let release = macro_release_short_label(reference.release)
+    if reference.index.to_u64() < library.len() {
+        let m = library[reference.index.to_u64()]
+        return .Some("Macro ${m.name} · ${release}")
+    }
+    .Some("Macro #${reference.index} ${release} (not in library)")
+}
+
+pub fn macro_ref_resolves(code: u32, library: [Macro]) -> bool {
+    match decode_macro_ref(code) {
+        .Some(r) => r.index.to_u64() < library.len()
+        .None => false
+    }
+}

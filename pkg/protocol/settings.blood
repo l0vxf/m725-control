@@ -1,0 +1,356 @@
+namespace m725.protocol
+
+// 86-byte settings block (op05 read / op06 write).
+
+pub const POLLING_OFFSET: u64 = 11
+pub const ACTIVE_PRESET_OFFSET: u64 = 12
+pub const PRESET_BASE: u64 = 14
+pub const PRESET_RECORD_LEN: u64 = 9
+pub const PRESET_COUNT: u64 = 5
+pub const SLEEP_BT_L1_OFFSET: u64 = 77
+pub const SLEEP_BT_L2_OFFSET: u64 = 78
+pub const SLEEP_G24_L1_OFFSET: u64 = 79
+pub const SLEEP_G24_L2_OFFSET: u64 = 80
+pub const DEBOUNCE_OFFSET: u64 = 81
+
+priv const REL_ENABLED: u64 = 0
+priv const REL_DPI: u64 = 2
+priv const REL_SECOND: u64 = 4
+priv const REL_RGB: u64 = 6
+
+pub const WRITE_TEMPLATE_OFFSETS: [u64; 4] = [61, 62, 70, 71]
+pub const WRITE_TEMPLATE_BYTE: u8 = 0x03
+
+pub const DPI_STEP: u32 = 50
+pub const DPI_CONFIRMED_MIN: u32 = 400
+pub const DPI_CONFIRMED_MAX: u32 = 4050
+pub const DPI_FORMULA_MIN: u32 = 50
+pub const DPI_FORMULA_MAX: u32 = 12800
+
+@derive(Copy, Eq, Show)
+pub enum DpiError {
+    NotMultipleOf50(u32)
+    OutOfRange(u32)
+    Unverified(u32)
+}
+
+@derive(Copy, Eq, Show)
+pub enum SleepField { BtLevel1, BtLevel2, G24Level1, G24Level2 }
+
+pub const SLEEP_FIELDS: [SleepField; 4] = [
+    .BtLevel1, .BtLevel2, .G24Level1, .G24Level2
+]
+
+pub fn SleepField.offset(f: SleepField) -> u64 {
+    match f {
+        .BtLevel1 => SLEEP_BT_L1_OFFSET
+        .BtLevel2 => SLEEP_BT_L2_OFFSET
+        .G24Level1 => SLEEP_G24_L1_OFFSET
+        .G24Level2 => SLEEP_G24_L2_OFFSET
+    }
+}
+
+pub fn SleepField.label(f: SleepField) -> str {
+    match f {
+        .BtLevel1 => "Bluetooth Level 1"
+        .BtLevel2 => "Bluetooth Level 2"
+        .G24Level1 => "2.4G Level 1"
+        .G24Level2 => "2.4G Level 2"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SleepError {
+    NotAnOption { field: SleepField, minutes: u8 }
+    NotCaptured { field: SleepField, minutes: u8 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SettingsError {
+    InvalidPresetIndex(u64)
+    InvalidActivePreset(u8)
+    Dpi(DpiError)
+    Sleep(SleepError)
+}
+
+@derive(Copy, Eq, Show)
+pub enum PollingRate { Hz125, Hz250, Hz500, Hz1000 }
+
+pub fn PollingRate.code(r: PollingRate) -> u8 {
+    match r {
+        .Hz125 => 0x00
+        .Hz250 => 0x01
+        .Hz500 => 0x02
+        .Hz1000 => 0x03
+    }
+}
+
+pub fn PollingRate.hz(r: PollingRate) -> u16 {
+    match r {
+        .Hz125 => 125
+        .Hz250 => 250
+        .Hz500 => 500
+        .Hz1000 => 1000
+    }
+}
+
+pub fn PollingRate.from_code(code: u8) -> Option<PollingRate> {
+    match code {
+        0x00 => .Some(.Hz125)
+        0x01 => .Some(.Hz250)
+        0x02 => .Some(.Hz500)
+        0x03 => .Some(.Hz1000)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Debounce { Ms6, Ms8, Ms12 }
+
+pub fn Debounce.code(d: Debounce) -> u8 {
+    match d {
+        .Ms6 => 0x00
+        .Ms8 => 0x01
+        .Ms12 => 0x02
+    }
+}
+
+pub fn Debounce.ms(d: Debounce) -> u16 {
+    match d {
+        .Ms6 => 6
+        .Ms8 => 8
+        .Ms12 => 12
+    }
+}
+
+pub fn Debounce.from_code(code: u8) -> Option<Debounce> {
+    match code {
+        0x00 => .Some(.Ms6)
+        0x01 => .Some(.Ms8)
+        0x02 => .Some(.Ms12)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq)
+pub struct SleepOption {
+    pub minutes: u8
+    pub confirmed: bool
+}
+
+pub fn sleep_options(field: SleepField) -> Vec<SleepOption> {
+    match field {
+        .BtLevel1 => [
+            SleepOption { minutes: 1, confirmed: false },
+            SleepOption { minutes: 2, confirmed: false },
+            SleepOption { minutes: 3, confirmed: true },
+            SleepOption { minutes: 5, confirmed: true },
+            SleepOption { minutes: 10, confirmed: true },
+            SleepOption { minutes: 15, confirmed: true }
+        ]
+        .BtLevel2 => [
+            SleepOption { minutes: 1, confirmed: false },
+            SleepOption { minutes: 2, confirmed: false },
+            SleepOption { minutes: 3, confirmed: false },
+            SleepOption { minutes: 5, confirmed: false },
+            SleepOption { minutes: 10, confirmed: true },
+            SleepOption { minutes: 15, confirmed: true },
+            SleepOption { minutes: 30, confirmed: true }
+        ]
+        .G24Level1 => [
+            SleepOption { minutes: 1, confirmed: false },
+            SleepOption { minutes: 2, confirmed: false },
+            SleepOption { minutes: 3, confirmed: true },
+            SleepOption { minutes: 5, confirmed: true },
+            SleepOption { minutes: 10, confirmed: false },
+            SleepOption { minutes: 15, confirmed: false }
+        ]
+        .G24Level2 => [
+            SleepOption { minutes: 1, confirmed: false },
+            SleepOption { minutes: 2, confirmed: false },
+            SleepOption { minutes: 3, confirmed: false },
+            SleepOption { minutes: 5, confirmed: false },
+            SleepOption { minutes: 10, confirmed: true },
+            SleepOption { minutes: 15, confirmed: true },
+            SleepOption { minutes: 30, confirmed: false }
+        ]
+    }
+}
+
+pub fn encode_dpi(dpi: u32) -> u16 fails { DpiError } {
+    let encoded = encode_dpi_unverified(dpi)?
+    if dpi < DPI_CONFIRMED_MIN || dpi > DPI_CONFIRMED_MAX {
+        fail .Unverified(dpi)
+    }
+    encoded
+}
+
+pub fn encode_dpi_unverified(dpi: u32) -> u16 fails { DpiError } {
+    if dpi % DPI_STEP != 0 {
+        fail .NotMultipleOf50(dpi)
+    }
+    if dpi < DPI_FORMULA_MIN || dpi > DPI_FORMULA_MAX {
+        fail .OutOfRange(dpi)
+    }
+    let k: u32 = dpi / DPI_STEP - 1
+    let k16 = k.to_u16()
+    k16 | (k16 << 8)
+}
+
+pub fn decode_dpi(encoded: u16) -> Option<u32> {
+    let lo = (encoded & 0xFF).to_u8()
+    let hi = (encoded >> 8).to_u8()
+    if lo != hi {
+        return .None
+    }
+    .Some(DPI_STEP * (lo.to_u32() + 1))
+}
+
+@derive(Copy, Eq)
+pub struct Preset {
+    pub enabled_raw: u8
+    pub dpi_encoded: u16
+    pub dpi: Option<u32>
+    pub second_raw: u16
+    pub rgb: [u8; 3]
+}
+
+pub fn Preset.is_enabled(p: Preset) -> bool {
+    p.enabled_raw == 0x01
+}
+
+@derive(Copy, Eq)
+pub struct SettingsBlock {
+    pub bytes: [u8; 86]
+}
+
+pub fn SettingsBlock.from_bytes(bytes: [u8; 86]) -> SettingsBlock {
+    SettingsBlock { bytes }
+}
+
+pub fn SettingsBlock.write_bytes(b: SettingsBlock) -> [u8; 86] {
+    let out = b.bytes
+    for off in WRITE_TEMPLATE_OFFSETS {
+        out[off] = WRITE_TEMPLATE_BYTE
+    }
+    out
+}
+
+pub fn SettingsBlock.polling_raw(b: SettingsBlock) -> u8 {
+    b.bytes[POLLING_OFFSET]
+}
+
+pub fn SettingsBlock.polling(b: SettingsBlock) -> Option<PollingRate> {
+    PollingRate.from_code(b.bytes[POLLING_OFFSET])
+}
+
+pub fn SettingsBlock.set_polling(mut b: SettingsBlock, rate: PollingRate) {
+    b.bytes[POLLING_OFFSET] = rate.code()
+}
+
+pub fn SettingsBlock.active_preset_index(b: SettingsBlock) -> u8 {
+    b.bytes[ACTIVE_PRESET_OFFSET]
+}
+
+pub fn SettingsBlock.set_active_preset(mut b: SettingsBlock, index: u8) -> () fails { SettingsError } {
+    if index.to_u64() >= PRESET_COUNT {
+        fail .InvalidActivePreset(index)
+    }
+    b.bytes[ACTIVE_PRESET_OFFSET] = index
+}
+
+priv fn record_offset(index: u64) -> u64 fails { SettingsError } {
+    if index >= PRESET_COUNT {
+        fail .InvalidPresetIndex(index)
+    }
+    PRESET_BASE + PRESET_RECORD_LEN * index
+}
+
+pub fn SettingsBlock.preset(b: SettingsBlock, index: u64) -> Preset fails { SettingsError } {
+    let base = record_offset(index)?
+    let d0 = b.bytes[base + REL_DPI]
+    let d1 = b.bytes[base + REL_DPI + 1]
+    let s0 = b.bytes[base + REL_SECOND]
+    let s1 = b.bytes[base + REL_SECOND + 1]
+    let dpi_encoded = d0.to_u16() | (d1.to_u16() << 8)
+    let second_raw = s0.to_u16() | (s1.to_u16() << 8)
+    Preset {
+        enabled_raw: b.bytes[base + REL_ENABLED],
+        dpi_encoded,
+        dpi: decode_dpi(dpi_encoded),
+        second_raw,
+        rgb: [
+            b.bytes[base + REL_RGB],
+            b.bytes[base + REL_RGB + 1],
+            b.bytes[base + REL_RGB + 2]
+        ]
+    }
+}
+
+pub fn SettingsBlock.set_preset_enabled(mut b: SettingsBlock, index: u64, enabled: bool) -> () fails { SettingsError } {
+    let base = record_offset(index)?
+    b.bytes[base + REL_ENABLED] = if enabled { 0x01 } else { 0x00 }
+}
+
+pub fn SettingsBlock.set_preset_dpi(mut b: SettingsBlock, index: u64, dpi: u32) -> () fails { SettingsError } {
+    let base = record_offset(index)?
+    let encoded = encode_dpi(dpi) catch { e => fail .Dpi(e) }
+    write_dpi_encoded(mut b, base, encoded)
+}
+
+pub fn SettingsBlock.set_preset_dpi_unverified(mut b: SettingsBlock, index: u64, dpi: u32) -> () fails { SettingsError } {
+    let base = record_offset(index)?
+    let encoded = encode_dpi_unverified(dpi) catch { e => fail .Dpi(e) }
+    write_dpi_encoded(mut b, base, encoded)
+}
+
+priv fn write_dpi_encoded(mut b: SettingsBlock, base: u64, encoded: u16) {
+    b.bytes[base + REL_DPI] = (encoded & 0xFF).to_u8()
+    b.bytes[base + REL_DPI + 1] = (encoded >> 8).to_u8()
+}
+
+pub fn SettingsBlock.set_preset_rgb(mut b: SettingsBlock, index: u64, rgb: [u8; 3]) -> () fails { SettingsError } {
+    let base = record_offset(index)?
+    b.bytes[base + REL_RGB] = rgb[0]
+    b.bytes[base + REL_RGB + 1] = rgb[1]
+    b.bytes[base + REL_RGB + 2] = rgb[2]
+}
+
+pub fn SettingsBlock.debounce_raw(b: SettingsBlock) -> u8 {
+    b.bytes[DEBOUNCE_OFFSET]
+}
+
+pub fn SettingsBlock.debounce(b: SettingsBlock) -> Option<Debounce> {
+    Debounce.from_code(b.bytes[DEBOUNCE_OFFSET])
+}
+
+pub fn SettingsBlock.set_debounce(mut b: SettingsBlock, debounce: Debounce) {
+    b.bytes[DEBOUNCE_OFFSET] = debounce.code()
+}
+
+pub fn SettingsBlock.sleep_minutes(b: SettingsBlock, field: SleepField) -> u8 {
+    b.bytes[field.offset()]
+}
+
+priv fn sleep_option(field: SleepField, minutes: u8) -> SleepOption fails { SleepError } {
+    let opts = sleep_options(field)
+    for o in opts {
+        if o.minutes == minutes {
+            return o
+        }
+    }
+    fail .NotAnOption { field, minutes }
+}
+
+pub fn SettingsBlock.set_sleep_minutes(mut b: SettingsBlock, field: SleepField, minutes: u8) -> () fails { SettingsError } {
+    let option = sleep_option(field, minutes) catch { e => fail .Sleep(e) }
+    if !option.confirmed {
+        fail .Sleep(.NotCaptured { field, minutes })
+    }
+    b.bytes[field.offset()] = minutes
+}
+
+pub fn SettingsBlock.set_sleep_minutes_unverified(mut b: SettingsBlock, field: SleepField, minutes: u8) -> () fails { SettingsError } {
+    let _option = sleep_option(field, minutes) catch { e => fail .Sleep(e) }
+    b.bytes[field.offset()] = minutes
+}

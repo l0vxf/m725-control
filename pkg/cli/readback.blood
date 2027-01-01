@@ -1,0 +1,87 @@
+namespace m725.cli
+
+// Read-back verification: compare what was written with what the device
+// returned after the write.
+
+/// Result of comparing what was written with what the device read back.
+@derive(Eq, Show)
+pub enum ReadbackVerdict {
+    /// Read-back equals the written bytes exactly.
+    Exact
+    /// The only differences are the four write-template bytes reading back as
+    /// `0x00` instead of the `0x03` that every captured write carried there.
+    OnlyWriteTemplateDiffers(Vec<ByteDiff>)
+    /// A real byte did not stick.
+    Mismatch(Vec<ByteDiff>)
+}
+
+priv fn is_template_offset(offset: u64) -> bool {
+    for o in m725.protocol.WRITE_TEMPLATE_OFFSETS {
+        if o == offset {
+            return true
+        }
+    }
+    false
+}
+
+/// Compare the 86-byte settings wire image with the settings read back.
+///
+/// Every captured write carried `0x03` at bytes 61, 62, 70 and 71 while every
+/// captured read returned `0x00` there. A difference limited to exactly those
+/// bytes (`03 -> 00`) is reported as `OnlyWriteTemplateDiffers`; any other
+/// difference is a `Mismatch`.
+pub fn verify_settings_readback(written_wire: [u8; 86], read_back: [u8; 86]) -> ReadbackVerdict {
+    let diffs = diff_bytes(written_wire, read_back)
+    if diffs.len() == 0 {
+        return .Exact
+    }
+    let only_template = true
+    for i in 0..diffs.len() {
+        let d = diffs[i]
+        if !is_template_offset(d.offset) || d.old != m725.protocol.WRITE_TEMPLATE_BYTE || d.new != 0x00 {
+            only_template = false
+        }
+    }
+    if only_template {
+        .OnlyWriteTemplateDiffers(diffs)
+    } else {
+        .Mismatch(diffs)
+    }
+}
+
+/// Compare the 126-byte key map written with the one read back; there is no
+/// template exception here.
+pub fn verify_keymap_readback(written: [u8; 126], read_back: [u8; 126]) -> ReadbackVerdict {
+    let diffs = diff_bytes(written, read_back)
+    if diffs.len() == 0 {
+        .Exact
+    } else {
+        .Mismatch(diffs)
+    }
+}
+
+/// Outcome of reading the key map back after an `op09` write.
+@derive(Eq, Show)
+pub enum KeymapReadbackVerdict {
+    /// Read-back equals the written block.
+    Exact
+    /// Read-back still equals the block read before the write. Live testing on
+    /// 2026-12-25 showed the mouse applies and persists `op09` writes while
+    /// `op07` keeps returning the pre-write block (even after reconnecting), so
+    /// this is the known stale-read-back case, not a failed write.
+    StaleEqualsPrevious
+    /// Read-back is neither the written block nor the previous block.
+    Mismatch(Vec<ByteDiff>)
+}
+
+/// Classify key-map read-back using the block read before the write as well as
+/// the block that was written.
+pub fn classify_keymap_readback(previous: [u8; 126], expected: [u8; 126], read_back: [u8; 126]) -> KeymapReadbackVerdict {
+    if read_back == expected {
+        .Exact
+    } else if read_back == previous {
+        .StaleEqualsPrevious
+    } else {
+        .Mismatch(diff_bytes(expected, read_back))
+    }
+}

@@ -1,0 +1,223 @@
+namespace m725.cli
+
+// Hex / RGB / key-action / macro-code parsing tests (mirrors cli_logic.rs).
+
+priv fn rejects_key(s: str) -> bool {
+    match try resolve_key_action(s) {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+priv fn rejects_macro(s: str, library: [m725.protocol.Macro]) -> bool {
+    match try resolve_macro_code(s, library) {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+priv fn key_named(name: str) -> m725.protocol.KeyboardKey {
+    match m725.protocol.keyboard_key_by_name(name) {
+        .Some(k) => k
+        .None => {
+            assert false
+            m725.protocol.KeyboardKey { usage: 0, name: "", label: "" }
+        }
+    }
+}
+
+test "hex_helpers" {
+    assert hex_lower([0x00, 0xAB, 0x0F]) == "00ab0f"
+    assert (parse_hex_3("00ab0F", "test")?) == [0x00, 0xAB, 0x0F]
+    assert (parse_hex_2("  aa bb  ", "test")?) == [0xAA, 0xBB]
+    let err3 = match try parse_hex_2("aabbcc", "test") {
+        .Err(e) => e.message()
+        .Ok(_) => ""
+    }
+    assert err3.contains("expected 2 bytes, got 3")
+    let err4 = match try parse_hex_2("aagb", "test") {
+        .Err(e) => e.message()
+        .Ok(_) => ""
+    }
+    assert err4.contains("invalid hex")
+    let err5 = match try parse_hex_2("abc", "test") {
+        .Err(e) => e.message()
+        .Ok(_) => ""
+    }
+    assert err5.contains("odd")
+}
+
+test "rgb_parsing_accepts_six_hex_digits_with_optional_hash" {
+    assert (parse_rgb("FF8000")?) == [0xFF, 0x80, 0x00]
+    assert (parse_rgb("#ff8000")?) == [0xFF, 0x80, 0x00]
+    assert (parse_rgb(" 00ff7f ")?) == [0x00, 0xFF, 0x7F]
+    for bad in ["", "FFF", "FF800", "FF80000", "GG8000", "#"] {
+        let failed = match try parse_rgb(bad) {
+            .Err(_) => true
+            .Ok(_) => false
+        }
+        assert failed
+    }
+    let err = match try parse_rgb("FFF") {
+        .Err(e) => e.message()
+        .Ok(_) => ""
+    }
+    assert err.contains("expected RRGGBB, e.g. FF8000")
+}
+
+test "parse_sleep_field_accepts_field_names" {
+    assert parse_sleep_field("bt-l1")? == .BtLevel1
+    assert parse_sleep_field("bt-l2")? == .BtLevel2
+    assert parse_sleep_field("2g4-l1")? == .G24Level1
+    assert parse_sleep_field("2g4-l2")? == .G24Level2
+    let failed = match try parse_sleep_field("other") {
+        .Err(e) => e.message().contains("unknown sleep field")
+        .Ok(_) => false
+    }
+    assert failed
+}
+
+test "typed_key_code_resolution_covers_fixed_fire_and_keyboard_grammar" {
+    for action in m725.protocol.FIXED_ACTIONS {
+        let name = action.name()
+        assert (resolve_key_action(name)?) == m725.protocol.KeyAction.Fixed(action)
+        assert m725.protocol.action_support(m725.protocol.KeyAction.Fixed(action)) == action.support()
+        assert (resolve_key_action("  ${name}  ")?) == m725.protocol.KeyAction.Fixed(action)
+    }
+    assert (resolve_key_action("fire:50:2")?) == m725.protocol.KeyAction.Fire { interval_ms: 50, count: 2 }
+    assert (resolve_key_action("fire:10:3")?) == m725.protocol.KeyAction.Fire { interval_ms: 10, count: 3 }
+    assert (resolve_key_action(" fire:25:4 ")?) == m725.protocol.KeyAction.Fire { interval_ms: 25, count: 4 }
+    assert m725.protocol.action_support(resolve_key_action("fire:50:2")?) == .Confirmed
+    assert m725.protocol.action_support(resolve_key_action("fire:10:3")?) == .Confirmed
+    assert m725.protocol.action_support(resolve_key_action("fire:25:4")?) == .Experimental
+
+    let none = m725.protocol.KeyboardModifiers.from_bits(0) ?? m725.protocol.KeyboardModifiers { bits: 0 }
+    let a = key_named("a")
+    let b = key_named("b")
+    let z = key_named("z")
+    assert (resolve_key_action("key:a")?) == m725.protocol.KeyAction.Keyboard { modifiers: none, key: a.clone() }
+    assert (resolve_key_action("ctrl+key:b")?) == m725.protocol.KeyAction.Keyboard { modifiers: m725.protocol.MOD_CTRL, key: b.clone() }
+    assert (resolve_key_action("shift+key:b")?) == m725.protocol.KeyAction.Keyboard { modifiers: m725.protocol.MOD_SHIFT, key: b.clone() }
+    assert (resolve_key_action("alt+key:b")?) == m725.protocol.KeyAction.Keyboard { modifiers: m725.protocol.MOD_ALT, key: b.clone() }
+    assert (resolve_key_action(" ctrl+shift+key:z ")?) == m725.protocol.KeyAction.Keyboard { modifiers: m725.protocol.MOD_CTRL.union(m725.protocol.MOD_SHIFT), key: z.clone() }
+    assert (resolve_key_action("win+key:a")?) == m725.protocol.KeyAction.Keyboard { modifiers: m725.protocol.MOD_WIN, key: a.clone() }
+
+    assert m725.protocol.action_support(resolve_key_action("key:a")?) == .Confirmed
+    assert m725.protocol.action_support(resolve_key_action("ctrl+key:b")?) == .Confirmed
+    assert m725.protocol.action_support(resolve_key_action("shift+key:b")?) == .Confirmed
+    assert m725.protocol.action_support(resolve_key_action("alt+key:b")?) == .Confirmed
+    assert m725.protocol.action_support(resolve_key_action("ctrl+shift+key:z")?) == .Experimental
+    assert m725.protocol.action_support(resolve_key_action("win+key:a")?) == .Experimental
+
+    assert m725.protocol.KEYBOARD_KEYS.len() == 106
+    for key in m725.protocol.KEYBOARD_KEYS {
+        assert (resolve_key_action("key:${key.name}")?) == m725.protocol.KeyAction.Keyboard { modifiers: none, key: key.clone() }
+    }
+}
+
+test "typed_key_code_resolution_rejects_bad_grammar" {
+    for bad in [
+        "", "   ", "nope", "DPI-CYCLE", "Left-click", "BACK", "KEY:A", "key:A",
+        "key:LEFT", "ctrl+key:B", "ctrl+CTRL+key:a", "fire:0:2", "fire:50:0",
+        "fire:50", "fire:50:2:1", "fire:300:2", "fire:50:300", "fire::2",
+        "fire:50:", "fire:-1:2", "fire:1.5:2", "fire: 50:2", "FIRE:50:2",
+        "key:not-a-key", "key:", "key:a:b", "ctrl++key:b", "ctrl+ctrl+key:b",
+        "shift+shift+key:a", "win+win+key:a", "super+key:a", "+key:b", "ctrl+",
+        "0x", "0x1000000", "1000000", "0xGGGGGG", "0x+100100",
+    ] {
+        assert rejects_key(bad)
+    }
+}
+
+test "raw_hex_resolution_accepts_only_decodable_actions_and_respects_support" {
+    assert (resolve_key_action("0x130300")?) == m725.protocol.KeyAction.Fixed(.DpiCycle)
+    assert (resolve_key_action("0X101000")?) == m725.protocol.KeyAction.Fixed(.Forward)
+    assert (resolve_key_action("100100")?) == m725.protocol.KeyAction.Fixed(.LeftClick)
+    assert (resolve_key_action(" 0x100800 ")?) == m725.protocol.KeyAction.Fixed(.Back)
+    assert (resolve_key_action("0x201006")?) == m725.protocol.KeyAction.Fixed(.Copy)
+    assert (resolve_key_action("0x20101D")?) == m725.protocol.KeyAction.Fixed(.Undo)
+    assert (resolve_key_action("0x130100")?) == m725.protocol.KeyAction.Fixed(.DpiPlus)
+    assert (resolve_key_action("0x130200")?) == m725.protocol.KeyAction.Fixed(.DpiMinus)
+    assert (resolve_key_action("0x308301")?) == m725.protocol.KeyAction.Fixed(.OpenPlayer)
+    let num_enter = resolve_key_action("0x200058")?
+    let none = m725.protocol.KeyboardModifiers.from_bits(0) ?? m725.protocol.KeyboardModifiers { bits: 0 }
+    assert num_enter == m725.protocol.KeyAction.Keyboard { modifiers: none, key: key_named("num-enter") }
+    assert m725.protocol.action_support(num_enter.clone()) == .Experimental
+
+    let fire = resolve_key_action("0x143202")?
+    assert fire == m725.protocol.KeyAction.Fire { interval_ms: 50, count: 2 }
+    assert m725.protocol.action_support(fire.clone()) == .Confirmed
+    let custom_fire = resolve_key_action("0x141904")?
+    assert custom_fire == m725.protocol.KeyAction.Fire { interval_ms: 25, count: 4 }
+    assert m725.protocol.action_support(custom_fire.clone()) == .Experimental
+    assert (resolve_key_action("0x140A03")?) == m725.protocol.KeyAction.Fire { interval_ms: 10, count: 3 }
+
+    let kb = resolve_key_action("0x200004")?
+    assert kb == m725.protocol.KeyAction.Keyboard { modifiers: none, key: key_named("a") }
+    assert m725.protocol.action_support(kb) == .Confirmed
+    let kb_ctrl_b = resolve_key_action("0x200105")?
+    assert kb_ctrl_b == m725.protocol.KeyAction.Keyboard { modifiers: m725.protocol.MOD_CTRL, key: key_named("b") }
+    assert m725.protocol.action_support(kb_ctrl_b) == .Confirmed
+    let kb_win = resolve_key_action("0x200804")?
+    assert kb_win == m725.protocol.KeyAction.Keyboard { modifiers: m725.protocol.MOD_WIN, key: key_named("a") }
+    assert m725.protocol.action_support(kb_win) == .Experimental
+
+    for bad in [
+        "0x700000", "700000", "0xA03000", "0xA03100", "0x130400", "0x2010FF",
+        "0x30CD01", "0xFFFFFF", "0x140000", "0x140002", "0x200000", "0x200066",
+        "0x0", "000000",
+    ] {
+        assert rejects_key(bad)
+    }
+}
+
+test "action_support_and_write_gate_distinguish_confirmed_live_tested_and_experimental" {
+    for confirmed in [
+        "left-click", "forward", "dpi-cycle", "play-pause", "volume-plus", "sleep",
+        "wake-up", "power", "copy", "undo", "fire:50:2", "fire:10:3", "key:a",
+        "ctrl+key:b", "shift+key:b", "alt+key:b",
+    ] {
+        let action = resolve_key_action(confirmed)?
+        assert m725.protocol.action_support(action.clone()) == .Confirmed
+        assert action_write_allowed(action.clone(), false)
+        assert action_write_allowed(action, true)
+    }
+    for live in ["back", "right-click", "middle-click"] {
+        let action = resolve_key_action(live)?
+        assert m725.protocol.action_support(action.clone()) == .LiveTested
+        assert !action_write_allowed(action.clone(), false)
+        assert action_write_allowed(action, true)
+    }
+    for experimental in [
+        "dpi-plus", "dpi-minus", "open-player", "stop", "pre-track", "next-track",
+        "volume-minus", "mute", "www-home", "www-refresh", "www-stop", "www-back",
+        "www-forward", "www-favorites", "www-search", "my-computer", "calculator",
+        "email", "key:num-enter", "key:application", "ctrl+key:non-us-hash",
+        "0x200054", "0x200065", "0x200087", "0x200091", "open", "new", "save",
+        "cut", "paste", "find", "select-all", "zoom-out", "zoom-in", "0x201012",
+        "0x201011", "0x201016", "0x20101B", "0x201019", "0x201009", "0x201004",
+        "0x20102D", "0x20102E", "fire:25:4", "fire:1:1", "fire:255:255",
+        "fire:10:2", "fire:50:3", "key:b", "ctrl+key:a", "ctrl+shift+key:z",
+        "win+key:a", "ctrl+win+key:a", "key:f12", "shift+key:z", "0x141904",
+        "0x200804", "0x200005",
+    ] {
+        let action = resolve_key_action(experimental)?
+        assert m725.protocol.action_support(action.clone()) == .Experimental
+        assert !action_write_allowed(action.clone(), false)
+        assert action_write_allowed(action, true)
+    }
+}
+
+test "accept_display_helpers_and_record_descriptions" {
+    assert record_description(0x100100) == "0x100100 Left click (confirmed)"
+    assert record_description(0x100200) == "0x100200 Right click (live-tested)"
+    assert record_description(0x141904) == "0x141904 Fire 25 ms / 4 keys (experimental)"
+    assert record_description(0x200004) == "0x200004 Keyboard A (confirmed)"
+    assert record_description(0xA03000) == "0xA03000 unknown"
+    assert record_description(0) == "empty"
+    let empty: Vec<m725.protocol.Macro> = []
+    assert record_description_with_library(0x700000, empty) == "0x700000 Macro #0 Regular (not in library)"
+    assert key_action_error_debug(.FireZeroInterval) == "FireZeroInterval"
+    assert key_action_error_debug(.KeyboardUsage(5)) == "KeyboardUsage(5)"
+    assert keymap_error_debug(.InvalidRecordIndex(42)) == "InvalidRecordIndex(42)"
+}

@@ -1,0 +1,109 @@
+namespace m725.protocol
+
+// 64-byte report framing: checksum, request builder/parser, reply validator.
+
+@derive(Copy, Eq, Show)
+pub enum ProtocolError {
+    PayloadTooLong { len: u64, max: u64 }
+    BadReportId { actual: u8 }
+    ReservedByteNonZero { actual: u8 }
+    PayloadLengthTooLarge { len: u8, max: u8 }
+    ChecksumMismatch { stored: u16, computed: u16 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplyError {
+    BadReportId { actual: u8 }
+    DeviceStatus { status: u8 }
+    HeaderMismatch { byte: u64, expected: u8, actual: u8 }
+}
+
+@derive(Copy, Eq)
+pub struct Request {
+    pub opcode: u8
+    pub offset: u16
+    pub len: u8
+    pub payload: [u8; 56]
+}
+
+@derive(Copy, Eq)
+pub struct ReplyData {
+    pub len: u8
+    pub bytes: [u8; 56]
+}
+
+pub fn checksum(report: [u8; 64]) -> u16 {
+    let sum: u64 = 0
+    for i in 3..64 {
+        sum = sum + report[i].to_u64()
+    }
+    (sum & 0xFFFF).to_u16()
+}
+
+pub fn build_request(opcode: u8, offset: u16, payload: [u8]) -> [u8; 64] fails { ProtocolError } {
+    if payload.len() > 56 {
+        fail .PayloadTooLong { len: payload.len(), max: 56 }
+    }
+    let report = [0u8; 64]
+    report[0] = REPORT_ID
+    report[3] = opcode
+    report[4] = payload.len().to_u8()
+    report[5] = (offset & 0xFF).to_u8()
+    report[6] = (offset >> 8).to_u8()
+    report[7] = 0x00
+    for i in 0..payload.len() {
+        report[8 + i] = payload[i]
+    }
+    let c = checksum(report)
+    report[1] = (c & 0xFF).to_u8()
+    report[2] = (c >> 8).to_u8()
+    report
+}
+
+pub fn parse_request(report: [u8; 64]) -> Request fails { ProtocolError } {
+    if report[0] != REPORT_ID {
+        fail .BadReportId { actual: report[0] }
+    }
+    let stored: u16 = (report[1].to_u16()) | (report[2].to_u16() << 8)
+    let computed = checksum(report)
+    if stored != computed {
+        fail .ChecksumMismatch { stored, computed }
+    }
+    if report[7] != 0x00 {
+        fail .ReservedByteNonZero { actual: report[7] }
+    }
+    let len = report[4]
+    if len > 56 {
+        fail .PayloadLengthTooLarge { len, max: 56 }
+    }
+    let offset: u16 = (report[5].to_u16()) | (report[6].to_u16() << 8)
+    let payload = [0u8; 56]
+    for i in 0..len.to_u64() {
+        payload[i] = report[8 + i]
+    }
+    Request { opcode: report[3], offset, len, payload }
+}
+
+pub fn validate_reply(request: [u8; 64], reply: [u8; 64]) -> ReplyData fails { ReplyError } {
+    if reply[0] != REPORT_ID {
+        fail .BadReportId { actual: reply[0] }
+    }
+    if reply[7] != 0x00 {
+        fail .DeviceStatus { status: reply[7] }
+    }
+    for byte in 1..7 {
+        if reply[byte] != request[byte] {
+            fail .HeaderMismatch { byte: byte, expected: request[byte], actual: reply[byte] }
+        }
+    }
+    let len = if request[4] > 56 { 56u8 } else { request[4] }
+    let bytes = [0u8; 56]
+    for i in 0..len.to_u64() {
+        bytes[i] = reply[8 + i]
+    }
+    ReplyData { len, bytes }
+}
+
+pub fn ReplyData.view(d: ReplyData) -> [u8] {
+    d.bytes[0..d.len.to_u64()]
+}

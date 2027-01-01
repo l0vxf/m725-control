@@ -1,0 +1,22 @@
+namespace m725.protocol
+
+// 34-byte descriptor block (op03 read only in all captures).
+
+pub const DESCRIPTOR_MAGIC: u16 = 0x55AA
+
+@derive(Copy, Eq)
+pub struct DescriptorBlock {
+    pub bytes: [u8; 34]
+}
+
+pub fn DescriptorBlock.from_bytes(bytes: [u8; 34]) -> DescriptorBlock {
+    DescriptorBlock { bytes }
+}
+
+pub fn DescriptorBlock.magic(v: DescriptorBlock) -> u16 {
+    (v.bytes[0].to_u16()) | (v.bytes[1].to_u16() << 8)
+}
+
+pub fn DescriptorBlock.magic_ok(v: DescriptorBlock) -> bool {
+    v.magic() == DESCRIPTOR_MAGIC
+}

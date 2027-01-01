@@ -1,0 +1,598 @@
+namespace m725.cli_app
+
+// m725-cli binary entry point: the only place that opens the mouse.
+
+priv const NS_PER_SEC: u64 = 1_000_000_000
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, m725.device.HidSetup, m725.device.HidIo } {
+        try {
+            run()?
+            0
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("error: ${e.message()}")
+                1
+            }
+        }
+    }
+}
+
+priv fn run() -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, m725.device.HidSetup, m725.device.Transport } fails { m725.cli.CliError } {
+    let cli = m725.cli.Cli.parse_validated(std.os.args())?
+    match cli.command {
+        .List => cmd_list()?
+        .Read { link } => cmd_read(link)?
+        .Backup { out, link } => cmd_backup(out, link)?
+        .Restore { input, apply, link } => cmd_restore(input, apply, link)?
+        .Dpi { cmd, link } => cmd_dpi(cmd, link)?
+        .Polling { cmd, link } => cmd_polling(cmd, link)?
+        .Debounce { cmd, link } => cmd_debounce(cmd, link)?
+        .Sleep { cmd, link } => cmd_sleep(cmd, link)?
+        .Rgb { cmd, link } => cmd_rgb(cmd, link)?
+        .Keymap { cmd, link } => cmd_keymap(cmd, link)?
+        .Macro { cmd, link } => cmd_macro(cmd, link)?
+        .Battery { link, wake_timeout } => cmd_battery(link, wake_timeout)?
+    }
+}
+
+priv fn print_line(s: str) -> () needs { std.sys.Stdio } fails { m725.cli.CliError } {
+    std.sys.Stdio.write_out("${s}\n") catch {
+        e => fail m725.cli.err("${e}")
+    }
+}
+
+priv fn print_raw(s: str) -> () needs { std.sys.Stdio } fails { m725.cli.CliError } {
+    std.sys.Stdio.write_out(s) catch {
+        e => fail m725.cli.err("${e}")
+    }
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } fails { m725.cli.CliError } {
+    std.sys.Fs.exists(path) catch {
+        e => fail m725.cli.err("${e}")
+    }
+}
+
+priv fn read_text_ctx(path: str, label: str) -> str needs { std.sys.Fs } fails { m725.cli.CliError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        e => fail m725.cli.err("could not read ${label} ${std.text.fmt_quoted(path)}: ${e}")
+    }
+    std.text.from_utf8(bytes) catch {
+        _ => fail m725.cli.err("could not read ${label} ${std.text.fmt_quoted(path)}: stream did not contain valid UTF-8")
+    }
+}
+
+priv fn write_text_ctx(path: str, text: str, label: str) -> () needs { std.sys.Fs } fails { m725.cli.CliError } {
+    std.sys.write_text(path, text) catch {
+        e => fail m725.cli.err("could not write ${label} ${std.text.fmt_quoted(path)}: ${e}")
+    }
+}
+
+priv fn open_link(pref: m725.device.LinkPreference) -> (m725.device.Link, m725.device.LinkKind) needs { m725.device.HidSetup } fails { m725.cli.CliError } {
+    let opened = match m725.device.open_config(pref) {
+        .Ok(v) => v
+        .Err(e) => fail m725.cli.err(e.message())
+    }
+    let (transport, kind) = opened
+    (m725.device.Link.for_link(transport, kind), kind)
+}
+
+priv fn retry_read_settings(
+    mut link: m725.device.Link,
+    kind: m725.device.LinkKind,
+    timeout_secs: u64,
+) -> m725.protocol.SettingsBlock needs { std.sys.Clock, std.sys.Stdio, m725.device.Transport } fails { m725.cli.CliError } {
+    let deadline = std.sys.Clock.now() + timeout_secs * NS_PER_SEC
+    let retries: u32 = 0
+    loop {
+        match (try link.read_settings()) {
+            .Ok(v) => return v
+            .Err(e) => {
+                let message = e.message()
+                if !m725.device.is_wake_retryable(kind, e) || std.sys.Clock.now() >= deadline {
+                    fail m725.cli.err(message)
+                }
+                retries = retries + 1
+                if retries == 1 || retries % 10 == 0 {
+                    std.sys.Stdio.eprintln("waiting for the wireless mouse to wake (${message}); retrying for up to ${timeout_secs}s...")
+                }
+                std.sys.Clock.sleep(std.time.millis(m725.device.WAKE_RETRY_PAUSE_MS.to_i64()))
+            }
+        }
+    }
+}
+
+priv fn retry_read_keymap(
+    mut link: m725.device.Link,
+    kind: m725.device.LinkKind,
+    timeout_secs: u64,
+) -> m725.protocol.KeyMapBlock needs { std.sys.Clock, std.sys.Stdio, m725.device.Transport } fails { m725.cli.CliError } {
+    let deadline = std.sys.Clock.now() + timeout_secs * NS_PER_SEC
+    let retries: u32 = 0
+    loop {
+        match (try link.read_keymap()) {
+            .Ok(v) => return v
+            .Err(e) => {
+                let message = e.message()
+                if !m725.device.is_wake_retryable(kind, e) || std.sys.Clock.now() >= deadline {
+                    fail m725.cli.err(message)
+                }
+                retries = retries + 1
+                if retries == 1 || retries % 10 == 0 {
+                    std.sys.Stdio.eprintln("waiting for the wireless mouse to wake (${message}); retrying for up to ${timeout_secs}s...")
+                }
+                std.sys.Clock.sleep(std.time.millis(m725.device.WAKE_RETRY_PAUSE_MS.to_i64()))
+            }
+        }
+    }
+}
+
+priv fn retry_read_all(
+    mut link: m725.device.Link,
+    kind: m725.device.LinkKind,
+    timeout_secs: u64,
+) -> m725.device.Snapshot needs { std.sys.Clock, std.sys.Stdio, m725.device.Transport } fails { m725.cli.CliError } {
+    let deadline = std.sys.Clock.now() + timeout_secs * NS_PER_SEC
+    let retries: u32 = 0
+    loop {
+        match (try link.read_all()) {
+            .Ok(v) => return v
+            .Err(e) => {
+                let message = e.message()
+                if !m725.device.is_wake_retryable(kind, e) || std.sys.Clock.now() >= deadline {
+                    fail m725.cli.err(message)
+                }
+                retries = retries + 1
+                if retries == 1 || retries % 10 == 0 {
+                    std.sys.Stdio.eprintln("waiting for the wireless mouse to wake (${message}); retrying for up to ${timeout_secs}s...")
+                }
+                std.sys.Clock.sleep(std.time.millis(m725.device.WAKE_RETRY_PAUSE_MS.to_i64()))
+            }
+        }
+    }
+}
+
+priv fn retry_read_battery(
+    mut link: m725.device.Link,
+    kind: m725.device.LinkKind,
+    timeout_secs: u64,
+) -> m725.protocol.BatteryReading needs { std.sys.Clock, std.sys.Stdio, m725.device.Transport } fails { m725.cli.CliError } {
+    let deadline = std.sys.Clock.now() + timeout_secs * NS_PER_SEC
+    let retries: u32 = 0
+    loop {
+        match (try link.read_battery_once(kind)) {
+            .Ok(v) => return v
+            .Err(e) => {
+                let message = e.message()
+                if !m725.device.is_wake_retryable(kind, e) || std.sys.Clock.now() >= deadline {
+                    fail m725.cli.err(message)
+                }
+                retries = retries + 1
+                if retries == 1 || retries % 10 == 0 {
+                    std.sys.Stdio.eprintln("waiting for the wireless mouse to wake (${message}); retrying for up to ${timeout_secs}s...")
+                }
+                std.sys.Clock.sleep(std.time.millis(m725.device.WAKE_RETRY_PAUSE_MS.to_i64()))
+            }
+        }
+    }
+}
+
+priv fn cmd_list() -> () needs { std.sys.Stdio, m725.device.HidSetup } fails { m725.cli.CliError } {
+    let devices = match m725.device.list_devices() {
+        .Ok(v) => v
+        .Err(e) => fail m725.cli.err(e.message())
+    }
+    if devices.len() == 0 {
+        print_line("no Redragon (VID 0x320F) HID devices found")?
+        return ()
+    }
+    for device in devices {
+        print_line(m725.cli.format_device_summary(device))?
+    }
+}
+
+priv fn cmd_read(link_choice: m725.cli.BatteryLink) -> () needs { std.sys.Stdio, std.sys.Clock, m725.device.HidSetup, m725.device.Transport } fails { m725.cli.CliError } {
+    let (link, kind) = open_link(link_choice.to_preference())?
+    let snapshot = retry_read_all(mut link, kind, m725.device.DEFAULT_WAKE_TIMEOUT_SECS)?
+    print_line(m725.cli.format_settings(snapshot.settings))?
+    print_line(m725.cli.format_keymap(snapshot.keymap))?
+    let magic_state = if snapshot.descriptor.magic_ok() {
+        "expected AA55 magic"
+    } else {
+        "UNEXPECTED magic"
+    }
+    print_line("descriptor: magic 0x${m725.cli.hex_upper_u16(snapshot.descriptor.magic())} (${magic_state}), 34 raw bytes (fields beyond magic UNKNOWN):")?
+    print_line("  ${m725.cli.hex_lower(snapshot.descriptor.bytes)}")?
+    m725.device.Link.close(link)
+}
+
+priv fn cmd_backup(out: str, link_choice: m725.cli.BatteryLink) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, m725.device.HidSetup, m725.device.Transport } fails { m725.cli.CliError } {
+    if fs_exists(out)? {
+        fail m725.cli.err("refusing to overwrite existing file ${std.text.fmt_quoted(out)}; pass a new --out path")
+    }
+    let (link, kind) = open_link(link_choice.to_preference())?
+    let snapshot = retry_read_all(mut link, kind, m725.device.DEFAULT_WAKE_TIMEOUT_SECS)?
+    let backup = m725.cli.Backup.from_snapshot(snapshot)
+    write_text_ctx(out, backup.to_text(), "backup")?
+    print_line("backup written to ${out}")?
+    print_line(m725.cli.format_settings(snapshot.settings))?
+    print_line(m725.cli.format_keymap(snapshot.keymap))?
+    print_line("descriptor magic 0x${m725.cli.hex_upper_u16(snapshot.descriptor.magic())}, bytes ${m725.cli.hex_lower(snapshot.descriptor.bytes)}")?
+    m725.device.Link.close(link)
+}
+
+priv fn cmd_restore(input: str, apply: bool, link_choice: m725.cli.BatteryLink) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, m725.device.HidSetup, m725.device.Transport } fails { m725.cli.CliError } {
+    let text = read_text_ctx(input, "backup")?
+    let target = m725.cli.Backup.from_text(text) catch {
+        e => fail m725.cli.err("invalid backup ${std.text.fmt_quoted(input)}: ${e.message()}")
+    }
+    let (link, kind) = open_link(link_choice.to_preference())?
+    let current_settings = retry_read_settings(mut link, kind, m725.device.DEFAULT_WAKE_TIMEOUT_SECS)?
+    let current_keymap = retry_read_keymap(mut link, kind, m725.device.DEFAULT_WAKE_TIMEOUT_SECS)?
+    let settings_differ = current_settings.bytes != target.settings.bytes
+    let keymap_readback_differs = current_keymap.bytes != target.keymap.bytes
+    print_line("restore from ${std.text.fmt_quoted(input)}")?
+    print_line("settings diff (current -> backup):")?
+    print_line(m725.cli.format_diff(current_settings.bytes, target.settings.bytes))?
+    print_line("keymap diff (current read-back -> backup):")?
+    print_line(m725.cli.format_diff(current_keymap.bytes, target.keymap.bytes))?
+    print_line("(the descriptor is stored in the backup for reference; it has no write path and is never written)")?
+    if !settings_differ && !keymap_readback_differs {
+        print_line("settings and key-map read-back already match the backup; the key map is still rewritten on --apply because op07 key-map read-back can be stale after an earlier key-map write.")?
+    }
+    if settings_differ {
+        print_line("settings write packets:")?
+        print_line(m725.cli.format_packets(m725.cli.settings_write_packets_for(target.settings, kind.transfer_mode())))?
+    }
+    print_line("keymap write packets (always written on --apply; op07 read-back may be stale):")?
+    print_line(m725.cli.format_packets(m725.cli.keymap_write_packets_for(target.keymap, kind.transfer_mode())))?
+    if !apply {
+        print_line("dry run: no changes written. Re-run with --apply to write these packets and verify by reading back.")?
+        m725.device.Link.close(link)
+        return ()
+    }
+    if settings_differ {
+        link.write_settings(target.settings) catch {
+            e => fail m725.cli.err(e.message())
+        }
+        let read_back = link.read_settings() catch {
+            e => fail m725.cli.err(e.message())
+        }
+        report_settings_readback(target.settings, read_back)?
+    }
+    link.write_keymap(target.keymap) catch {
+        e => fail m725.cli.err(e.message())
+    }
+    let read_back = link.read_keymap() catch {
+        e => fail m725.cli.err(e.message())
+    }
+    report_keymap_readback(current_keymap, target.keymap, read_back)?
+    print_line("restore complete")?
+    m725.device.Link.close(link)
+}
+
+priv fn apply_or_dry_run_settings(
+    mut link: m725.device.Link,
+    kind: m725.device.LinkKind,
+    old: m725.protocol.SettingsBlock,
+    new: m725.protocol.SettingsBlock,
+    apply: bool,
+    summary: str,
+) -> () needs { std.sys.Stdio, m725.device.Transport } fails { m725.cli.CliError } {
+    print_line(summary)?
+    if new == old {
+        print_line("no change needed; nothing written")?
+        return ()
+    }
+    print_line("settings byte diff (current -> new):")?
+    print_line(m725.cli.format_diff(old.bytes, new.bytes))?
+    print_line("write packets (note the captured write template at bytes 61, 62, 70, 71 = 0x03):")?
+    print_line(m725.cli.format_packets(m725.cli.settings_write_packets_for(new, kind.transfer_mode())))?
+    if !apply {
+        print_line("dry run: no changes written. Re-run with --apply to write these packets and verify by reading back.")?
+        return ()
+    }
+    link.write_settings(new) catch {
+        e => fail m725.cli.err(e.message())
+    }
+    let read_back = link.read_settings() catch {
+        e => fail m725.cli.err(e.message())
+    }
+    report_settings_readback(new, read_back)?
+}
+
+priv fn apply_or_dry_run_keymap(
+    mut link: m725.device.Link,
+    kind: m725.device.LinkKind,
+    old: m725.protocol.KeyMapBlock,
+    new: m725.protocol.KeyMapBlock,
+    apply: bool,
+    summary: str,
+) -> () needs { std.sys.Stdio, std.sys.Clock, m725.device.Transport } fails { m725.cli.CliError } {
+    print_line(summary)?
+    print_line("keymap byte diff (current read-back -> new):")?
+    print_line(m725.cli.format_diff(old.bytes, new.bytes))?
+    print_line("write packets:")?
+    print_line(m725.cli.format_packets(m725.cli.keymap_write_packets_for(new, kind.transfer_mode())))?
+    if new == old {
+        print_line("note: key-map read-back already matches this block, but op07 read-back can be stale after an earlier key-map write; --apply still writes the full block.")?
+    }
+    if !apply {
+        print_line("dry run: no changes written. Re-run with --apply to write these packets.")?
+        return ()
+    }
+    link.write_keymap(new) catch {
+        e => fail m725.cli.err(e.message())
+    }
+    let read_back = link.read_keymap() catch {
+        e => fail m725.cli.err(e.message())
+    }
+    report_keymap_readback(old, new, read_back)?
+}
+
+priv fn report_settings_readback(expected: m725.protocol.SettingsBlock, read_back: m725.protocol.SettingsBlock) -> () needs { std.sys.Stdio } fails { m725.cli.CliError } {
+    let wire = expected.write_bytes()
+    match m725.cli.verify_settings_readback(wire, read_back.bytes) {
+        .Exact => {
+            print_line("read-back verification: exact match")?
+        }
+        .OnlyWriteTemplateDiffers(diffs) => {
+            print_line("read-back verification: all setting bytes match; the write-template bytes read back as 0x00 instead of the 0x03 that was sent:")?
+            for i in 0..diffs.len() {
+                let d = diffs[i]
+                print_line("  byte ${d.offset} (0x${std.text.fmt_hex_u64_upper(d.offset, 2)}): sent 0x${m725.cli.hex_upper_byte(d.old)}, read 0x${m725.cli.hex_upper_byte(d.new)}")?
+            }
+        }
+        .Mismatch(diffs) => {
+            fail m725.cli.err("read-back verification FAILED: ${diffs.len()} byte(s) differ from what was written:\n${m725.cli.format_diff(wire, read_back.bytes)}")
+        }
+    }
+}
+
+priv fn report_keymap_readback(
+    previous: m725.protocol.KeyMapBlock,
+    expected: m725.protocol.KeyMapBlock,
+    read_back: m725.protocol.KeyMapBlock,
+) -> () needs { std.sys.Stdio } fails { m725.cli.CliError } {
+    match m725.cli.classify_keymap_readback(previous.bytes, expected.bytes, read_back.bytes) {
+        .Exact => {
+            print_line("read-back verification: exact match")?
+        }
+        .StaleEqualsPrevious => {
+            print_line("key-map write acknowledged by device (all packets echoed); read-back still shows the pre-write block.")?
+            print_line("known device quirk: op07 key-map read-back stays stale after op09 writes (live-verified 2026-12-25: the mapping did take effect on the mouse and persisted across a reconnect). Read-back cannot confirm the new mapping.")?
+        }
+        .Mismatch(diffs) => {
+            fail m725.cli.err("read-back verification FAILED: read-back is neither the written block nor the pre-write block; ${diffs.len()} byte(s) differ from what was written:\n${m725.cli.format_diff(expected.bytes, read_back.bytes)}")
+        }
+    }
+}
+
+priv fn cmd_battery(link_choice: m725.cli.BatteryLink, wake_timeout_secs: u64) -> () needs { std.sys.Stdio, std.sys.Clock, m725.device.HidSetup, m725.device.Transport } fails { m725.cli.CliError } {
+    let (link, kind) = open_link(link_choice.to_preference())?
+    let reading = retry_read_battery(mut link, kind, wake_timeout_secs)?
+    print_line(m725.cli.format_battery_report(kind, reading))?
+    m725.device.Link.close(link)
+}
+
+priv fn cmd_dpi(cmd: m725.cli.DpiCmd, link_choice: m725.cli.BatteryLink) -> () needs { std.sys.Stdio, std.sys.Clock, m725.device.HidSetup, m725.device.Transport } fails { m725.cli.CliError } {
+    let (link, kind) = open_link(link_choice.to_preference())?
+    let old = retry_read_settings(mut link, kind, m725.device.DEFAULT_WAKE_TIMEOUT_SECS)?
+    match cmd {
+        .Set { preset, dpi, experimental, apply } => {
+            let (new, summary) = m725.cli.plan_dpi_set(old, preset, dpi, experimental)?
+            apply_or_dry_run_settings(mut link, kind, old, new, apply, summary)?
+        }
+        .Enable { preset, apply } => {
+            let (new, summary) = m725.cli.plan_dpi_enable(old, preset, true)?
+            apply_or_dry_run_settings(mut link, kind, old, new, apply, summary)?
+        }
+        .Disable { preset, apply } => {
+            let (new, summary) = m725.cli.plan_dpi_enable(old, preset, false)?
+            apply_or_dry_run_settings(mut link, kind, old, new, apply, summary)?
+        }
+        .Active { preset, apply } => {
+            let (new, summary) = m725.cli.plan_active_preset(old, preset)?
+            apply_or_dry_run_settings(mut link, kind, old, new, apply, summary)?
+        }
+    }
+    m725.device.Link.close(link)
+}
+
+priv fn cmd_polling(cmd: m725.cli.PollingCmd, link_choice: m725.cli.BatteryLink) -> () needs { std.sys.Stdio, std.sys.Clock, m725.device.HidSetup, m725.device.Transport } fails { m725.cli.CliError } {
+    match cmd {
+        .Set { rate, apply } => {
+            let _ = m725.cli.resolve_polling_rate(rate)?
+            let (link, kind) = open_link(link_choice.to_preference())?
+            let old = retry_read_settings(mut link, kind, m725.device.DEFAULT_WAKE_TIMEOUT_SECS)?
+            let (new, summary) = m725.cli.plan_polling_set(old, rate)?
+            apply_or_dry_run_settings(mut link, kind, old, new, apply, summary)?
+            m725.device.Link.close(link)
+        }
+    }
+}
+
+priv fn cmd_debounce(cmd: m725.cli.DebounceCmd, link_choice: m725.cli.BatteryLink) -> () needs { std.sys.Stdio, std.sys.Clock, m725.device.HidSetup, m725.device.Transport } fails { m725.cli.CliError } {
+    match cmd {
+        .Set { ms, apply } => {
+            if !(ms == 6 || ms == 8 || ms == 12) {
+                fail m725.cli.err("unsupported debounce ${ms} ms; supported values: 6, 8, 12")
+            }
+            let (link, kind) = open_link(link_choice.to_preference())?
+            let old = retry_read_settings(mut link, kind, m725.device.DEFAULT_WAKE_TIMEOUT_SECS)?
+            let (new, summary) = m725.cli.plan_debounce_set(old, ms)?
+            apply_or_dry_run_settings(mut link, kind, old, new, apply, summary)?
+            m725.device.Link.close(link)
+        }
+    }
+}
+
+priv fn cmd_sleep(cmd: m725.cli.SleepCmd, link_choice: m725.cli.BatteryLink) -> () needs { std.sys.Stdio, std.sys.Clock, m725.device.HidSetup, m725.device.Transport } fails { m725.cli.CliError } {
+    match cmd {
+        .Set { field, minutes, experimental, apply } => {
+            let field = m725.cli.parse_sleep_field(field)?
+            let options = m725.protocol.sleep_options(field)
+            let chosen: Option<m725.protocol.SleepOption> = .None
+            let list = ""
+            for i in 0..options.len() {
+                if i > 0 {
+                    list.push(", ")
+                }
+                list.push("${options[i].minutes}")
+                if minutes == options[i].minutes.to_u32() {
+                    chosen = .Some(options[i])
+                }
+            }
+            match chosen {
+                .None => {
+                    fail m725.cli.err("Sleep ${field.label()}: ${minutes} min is not an option for ${field.label()}; options are: ${list}")
+                }
+                .Some(option) => {
+                    if !option.confirmed && !experimental {
+                        fail m725.cli.err("Sleep ${field.label()}: ${minutes} min was not captured; pass --experimental to use this uncaptured sleep option")
+                    }
+                }
+            }
+            let (link, kind) = open_link(link_choice.to_preference())?
+            let old = retry_read_settings(mut link, kind, m725.device.DEFAULT_WAKE_TIMEOUT_SECS)?
+            let (new, summary) = m725.cli.plan_sleep_set(old, field, minutes, experimental)?
+            apply_or_dry_run_settings(mut link, kind, old, new, apply, summary)?
+            m725.device.Link.close(link)
+        }
+    }
+}
+
+priv fn cmd_rgb(cmd: m725.cli.RgbCmd, link_choice: m725.cli.BatteryLink) -> () needs { std.sys.Stdio, std.sys.Clock, m725.device.HidSetup, m725.device.Transport } fails { m725.cli.CliError } {
+    match cmd {
+        .Set { preset, color, experimental, apply } => {
+            let rgb = m725.cli.parse_rgb(color)?
+            if !experimental {
+                fail m725.cli.err("writing RGB for Dpi${preset} is experimental (only fixed per-preset colours were captured); pass --experimental to allow it")
+            }
+            let (link, kind) = open_link(link_choice.to_preference())?
+            let old = retry_read_settings(mut link, kind, m725.device.DEFAULT_WAKE_TIMEOUT_SECS)?
+            let (new, summary) = m725.cli.plan_rgb_set(old, preset, rgb, experimental)?
+            apply_or_dry_run_settings(mut link, kind, old, new, apply, summary)?
+            m725.device.Link.close(link)
+        }
+    }
+}
+
+priv fn cmd_macro(cmd: m725.cli.MacroCmd, link_choice: m725.cli.BatteryLink) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, m725.device.HidSetup, m725.device.Transport } fails { m725.cli.CliError } {
+    match cmd {
+        .Upload { file, experimental, apply } => {
+            let text = read_text_ctx(file, "macro file")?
+            let library = m725.protocol.parse_macros_file(text) catch {
+                e => fail m725.cli.err("invalid macro file ${std.text.fmt_quoted(file)}: ${e.message()}")
+            }
+            let payload = m725.protocol.build_macro_payload(library) catch {
+                e => fail m725.cli.err("invalid macro list: ${e.message()}; nothing was sent")
+            }
+            if !m725.cli.macro_write_allowed(library, experimental) {
+                fail m725.cli.err("the macro file contains events outside the confirmed set (only keyboard a/b/c and mouse left/right were captured); pass --experimental to write it")
+            }
+            let (link, kind) = open_link(link_choice.to_preference())?
+            let mode = kind.transfer_mode()
+            let chunks = m725.protocol.write_macro_chunks_for(payload, mode) catch {
+                e => fail m725.cli.err(e.message())
+            }
+            print_line("${file}:")?
+            print_raw(m725.cli.format_macro_upload(library, payload, chunks, mode))?
+            if !apply {
+                print_line("dry run: nothing written. Re-run with --apply to upload these packets (there is no macro read-back to verify afterwards).")?
+                m725.device.Link.close(link)
+                return ()
+            }
+            link.upload_macros(payload) catch {
+                e => fail m725.cli.err("macro upload failed: ${e.message()}")
+            }
+            print_line("macro list uploaded: ${payload.len()} byte(s) in ${chunks.len()} packet(s), all echoed by the device (no read-back exists)")?
+            m725.device.Link.close(link)
+        }
+    }
+}
+
+priv fn cmd_keymap(cmd: m725.cli.KeymapCmd, link_choice: m725.cli.BatteryLink) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, m725.device.HidSetup, m725.device.Transport } fails { m725.cli.CliError } {
+    match cmd {
+        .Set { record, code, macros, experimental, apply } => {
+            if code.trim().starts_with("macro:") {
+                return set_macro_keymap(record, code, macros, experimental, apply, link_choice)?
+            }
+            let macros_unused = match macros {
+                .Some(_) => true
+                .None => false
+            }
+            if macros_unused {
+                fail m725.cli.err("--macros is only used with a macro:<index>:<mode>[:<rate>] code; nothing was sent")
+            }
+            let action = m725.cli.resolve_key_action(code)?
+            if !m725.cli.action_write_allowed(action, experimental) {
+                fail m725.cli.err("key action ${m725.protocol.action_display(action)} is not confirmed; pass --experimental to write it")
+            }
+            let (link, kind) = open_link(link_choice.to_preference())?
+            let old = retry_read_keymap(mut link, kind, m725.device.DEFAULT_WAKE_TIMEOUT_SECS)?
+            let (new, summary) = m725.cli.plan_keymap_set(old, record.to_u64(), action, experimental)?
+            apply_or_dry_run_keymap(mut link, kind, old, new, apply, summary)?
+            m725.device.Link.close(link)
+        }
+    }
+}
+
+priv fn set_macro_keymap(
+    record: u8,
+    code: str,
+    macros: Option<str>,
+    experimental: bool,
+    apply: bool,
+    link_choice: m725.cli.BatteryLink,
+) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, m725.device.HidSetup, m725.device.Transport } fails { m725.cli.CliError } {
+    let macros_path = match macros {
+        .Some(p) => p
+        .None => {
+            fail m725.cli.err("macro key codes need --macros <FILE> (the macro list that will be uploaded); nothing was sent")
+        }
+    }
+    let text = read_text_ctx(macros_path, "macro file")?
+    let library = m725.protocol.parse_macros_file(text) catch {
+        e => fail m725.cli.err("invalid macro file ${std.text.fmt_quoted(macros_path)}: ${e.message()}")
+    }
+    let reference = m725.cli.resolve_macro_code(code, library)?
+    let payload = m725.protocol.build_macro_payload(library) catch {
+        e => fail m725.cli.err("invalid macro list: ${e.message()}; nothing was sent")
+    }
+    if !m725.cli.macro_write_allowed(library, experimental) {
+        fail m725.cli.err("the macro file contains events outside the confirmed set (only keyboard a/b/c and mouse left/right were captured); pass --experimental to write it")
+    }
+    let (link, kind) = open_link(link_choice.to_preference())?
+    let mode = kind.transfer_mode()
+    let macro_chunks = m725.protocol.write_macro_chunks_for(payload, mode) catch {
+        e => fail m725.cli.err(e.message())
+    }
+    let old = retry_read_keymap(mut link, kind, m725.device.DEFAULT_WAKE_TIMEOUT_SECS)?
+    let (new, summary) = m725.cli.plan_keymap_set_macro(old, record.to_u64(), reference, library, experimental)?
+    print_line(summary)?
+    print_line("${macros_path}:")?
+    print_raw(m725.cli.format_macro_upload(library, payload, macro_chunks, mode))?
+    print_line("keymap byte diff (current read-back -> new):")?
+    print_line(m725.cli.format_diff(old.bytes, new.bytes))?
+    print_line("keymap write packets:")?
+    print_line(m725.cli.format_packets(m725.cli.keymap_write_packets_for(new, mode)))?
+    if !apply {
+        print_line("dry run: nothing written. Re-run with --apply to upload the macro list and then write the key map.")?
+        m725.device.Link.close(link)
+        return ()
+    }
+    link.upload_macros(payload) catch {
+        e => fail m725.cli.err("macro upload failed: ${e.message()}; the key map was not written")
+    }
+    print_line("macro list uploaded: ${payload.len()} byte(s) in ${macro_chunks.len()} packet(s), all echoed by the device")?
+    link.write_keymap(new) catch {
+        e => fail m725.cli.err("key map write failed after macro upload: ${e.message()}")
+    }
+    let read_back = link.read_keymap() catch {
+        e => fail m725.cli.err(e.message())
+    }
+    report_keymap_readback(old, new, read_back)?
+    m725.device.Link.close(link)
+}

@@ -1,0 +1,223 @@
+namespace m725.gui
+
+priv fn theme_test_lum(t: Tone) -> u32 {
+    ((t.rgb >> 16u32) & 255u32) * 3u32 + ((t.rgb >> 8u32) & 255u32) * 6u32 + (t.rgb & 255u32)
+}
+
+test "theme_light_palette_keeps_the_pinned_satin_tokens" {
+    let p = light_palette()
+    assert p.bg.rgb == 0xEDEFF2
+    assert p.bg_top.rgb == 0xF4F5F7
+    assert p.bg_bottom.rgb == 0xE6E8EC
+    assert p.panel.rgb == 0xF2F3F6
+    assert p.card.rgb == 0xFFFFFF
+    assert p.border.rgb == 0xCDD1D8
+    assert p.text.rgb == 0x181A1D
+    assert p.text_secondary.rgb == 0x4D535C
+    assert p.accent.rgb == 0x5C6470
+    assert p.accent_fill.rgb == 0xBFC4CC
+    assert p.accent_soft.rgb == 0xDDE2E8
+    assert p.on_accent.rgb == 0x141518
+    assert p.surface_selected.rgb == 0xDDE2E8
+    assert p.highlight.rgb == 0xFFFFFF
+    assert p.highlight.alpha == 235u8
+    assert p.grain_tint.alpha >= 1u8 && p.grain_tint.alpha <= 12u8
+}
+
+test "theme_dark_palette_keeps_the_pinned_brushed_graphite_tokens" {
+    let p = dark_palette()
+    assert p.bg.rgb == 0x101113
+    assert p.bg_top.rgb == 0x131518
+    assert p.bg_bottom.rgb == 0x0D0E10
+    assert p.panel.rgb == 0x181A1D
+    assert p.sidebar.rgb == 0x181A1D
+    assert p.card.rgb == 0x202327
+    assert p.border.rgb == 0x34383D
+    assert p.text.rgb == 0xE5E7EB
+    assert p.text_secondary.rgb == 0x92979F
+    assert p.accent.rgb == 0xBFC4CC
+    assert p.accent_ink.rgb == 0xD4D8DE
+    assert p.accent_soft.rgb == 0x242930
+    assert p.accent_fill.rgb == 0xBFC4CC
+    assert p.on_accent.rgb == 0x141518
+    assert p.highlight.rgb == 0xFFFFFF
+    assert p.highlight.alpha == 20u8
+    assert p.grain_tint.alpha >= 1u8 && p.grain_tint.alpha <= 12u8
+    for surface in [p.bg_top, p.bg_bottom, p.panel, p.card, p.border, p.code_bg] {
+        let r = ((surface.rgb >> 16u32) & 255u32).to_u8()
+        let g = ((surface.rgb >> 8u32) & 255u32).to_u8()
+        let b = (surface.rgb & 255u32).to_u8()
+        assert r >= 0x0D && r <= 0x38
+        assert r == g || r <= b
+    }
+    assert theme_test_lum(p.card) > theme_test_lum(p.panel)
+    assert theme_test_lum(p.panel) > theme_test_lum(p.bg_top)
+}
+
+test "theme_both_themes_share_the_brushed_silver_action_ramp" {
+    let light = light_palette()
+    let dark = dark_palette()
+    for p in [light, dark] {
+        assert p.metal_top.rgb == 0xD4D8DE
+        assert p.metal_bottom.rgb == 0xBFC4CC
+        assert p.metal_ink.rgb == 0x141518
+        assert theme_test_lum(p.metal_top) > theme_test_lum(p.metal_bottom)
+        assert p.accent_fill.rgb == p.metal_bottom.rgb
+        for stop in [p.metal_top, p.metal_bottom, p.metal_hover_top, p.metal_hover_bottom, p.metal_active_top, p.metal_active_bottom] {
+            assert contrast_ratio(p.metal_ink, stop) >= 7.0
+        }
+        for stop in [p.metal_border, p.metal_hover_border, p.metal_active_border] {
+            assert contrast_ratio(stop, p.card) >= 1.6
+        }
+    }
+    assert light.metal_top.rgb == dark.metal_top.rgb
+    assert light.metal_bottom.rgb == dark.metal_bottom.rgb
+}
+
+test "theme_body_text_meets_wcag_aa_in_both_themes" {
+    for p in [light_palette(), dark_palette()] {
+        assert contrast_ratio(p.text, p.bg_top) >= 7.0
+        assert contrast_ratio(p.text, p.bg_bottom) >= 7.0
+        assert contrast_ratio(p.text, p.panel) >= 7.0
+        assert contrast_ratio(p.text, p.card) >= 7.0
+        assert contrast_ratio(p.text_secondary, p.card) >= 4.5
+        assert contrast_ratio(p.text_muted, p.card) >= 4.5
+        assert contrast_ratio(p.accent_ink, p.card) >= 4.5
+        assert contrast_ratio(p.on_accent, p.accent_fill) >= 4.5
+        assert contrast_ratio(p.success, p.success_soft) >= 4.5
+        assert contrast_ratio(p.warning, p.warning_soft) >= 4.5
+        assert contrast_ratio(p.error, p.error_soft) >= 4.5
+        assert contrast_ratio(p.steel, p.steel_soft) >= 4.5
+        assert contrast_ratio(p.error, p.card) >= 4.5
+        assert contrast_ratio(p.warning, p.card) >= 4.5
+        assert contrast_ratio(p.success, p.card) >= 4.5
+        assert contrast_ratio(p.steel, p.card) >= 4.5
+    }
+}
+
+test "theme_interactive_boundaries_meet_non_text_contrast" {
+    for p in [light_palette(), dark_palette()] {
+        assert contrast_ratio(p.border_strong, p.card) >= 3.0
+        assert contrast_ratio(p.border_strong, p.panel) >= 3.0
+        assert contrast_ratio(p.border_strong, p.bg_top) >= 3.0
+        assert contrast_ratio(p.accent, p.card) >= 3.0
+        assert contrast_ratio(p.accent_ink, p.card) >= 3.0
+        assert contrast_ratio(p.accent_ink, p.bg_top) >= 3.0
+        assert contrast_ratio(p.metal_border, p.card) >= 3.0
+        assert contrast_ratio(p.metal_border, p.panel) >= 3.0
+        assert contrast_ratio(p.text_disabled, p.panel) >= 3.0
+        assert contrast_ratio(p.text_disabled, p.card) >= 3.0
+        assert contrast_ratio(p.text_disabled, p.panel) < contrast_ratio(p.text_secondary, p.panel)
+    }
+}
+
+test "theme_dark_layers_separate_by_lightness_and_soft_shadows" {
+    let dark = dark_palette()
+    let light = light_palette()
+    assert theme_test_lum(dark.card) > theme_test_lum(dark.panel)
+    assert theme_test_lum(dark.panel) > theme_test_lum(dark.bg_top)
+    assert theme_test_lum(dark.bg_top) > theme_test_lum(dark.bg_bottom)
+    assert theme_test_lum(dark.surface_hover) > theme_test_lum(dark.card)
+    assert theme_test_lum(dark.surface_active) < theme_test_lum(dark.panel)
+    assert theme_test_lum(dark.code_bg) < theme_test_lum(dark.panel)
+    assert theme_test_lum(dark.track_bg) < theme_test_lum(dark.card)
+    for p in [light, dark] {
+        for s in [p.shadow_card, p.shadow_raised, p.shadow_button, p.shadow_primary, p.shadow_mark] {
+            assert s.blur <= 24u8
+            assert s.offset_y <= 8i32
+            assert s.spread == 0u8
+            assert s.alpha >= 8u8
+        }
+    }
+    assert dark.shadow_card.alpha > light.shadow_card.alpha
+    assert dark.shadow_primary.alpha > light.shadow_primary.alpha
+    assert dark.shadow_modal.blur <= 48u8 && light.shadow_modal.blur <= 40u8
+}
+
+test "theme_contrast_math_matches_known_anchors" {
+    assert std.f32.abs(contrast_ratio(WHITE_TONE, BLACK_TONE) - 21.0) < 0.01
+    assert std.f32.abs(contrast_ratio(WHITE_TONE, WHITE_TONE) - 1.0) < 0.001
+    let light = light_palette()
+    let dark = dark_palette()
+    assert contrast_ratio(light.text, light.bg_top) > contrast_ratio(light.text_muted, light.bg_top)
+    assert contrast_ratio(dark.text, dark.bg_top) > contrast_ratio(dark.text_muted, dark.bg_top)
+}
+
+test "theme_spacing_radii_type_and_motion_follow_the_grid" {
+    assert SPACE_1 == 4.0 && SPACE_2 == 8.0 && SPACE_3 == 12.0
+    assert SPACE_4 == 16.0 && SPACE_6 == 24.0 && SPACE_8 == 32.0
+    assert RADIUS_SM == 8 && RADIUS_MD == 10 && RADIUS_LG == 16
+    assert RADIUS_CARD == 12 && RADIUS_BUTTON == 10 && RADIUS_CHIP == 8
+    assert CONTROL_HEIGHT == 40.0 && CARD_PADDING == 16
+    assert TYPE_TITLE == 24.0 && TYPE_BODY == 14.0 && TYPE_CAPTION == 12.0
+    assert MOTION_FAST == 0.15 && MOTION_BASE == 0.18 && MOTION_SLOW == 0.20
+    assert MOTION_FAST >= 0.15 && MOTION_SLOW <= 0.20
+}
+
+test "theme_grain_tile_is_static_and_faint" {
+    let first = grain_pixels()
+    let second = grain_pixels()
+    assert first.len() == 128u64 * 128u64
+    assert first.len() == second.len()
+    let dark: u64 = 0u64
+    let light: u64 = 0u64
+    let i: u64 = 0u64
+    while i < first.len() {
+        assert first[i] == second[i]
+        if first[i] < 90u8 { dark = dark + 1u64 }
+        if first[i] > 165u8 { light = light + 1u64 }
+        i = i + 1u64
+    }
+    assert dark > 1000u64 && light > 1000u64
+    for p in [light_palette(), dark_palette()] {
+        assert p.grain_tint.alpha >= 1u8 && p.grain_tint.alpha <= 12u8
+    }
+}
+
+test "theme_color_mix_reaches_both_ends_and_blends_between" {
+    let a = tone_rgb(10, 20, 30)
+    let b = tone_rgb(110, 220, 230)
+    assert mix_tone(a, b, 0.0).rgb == a.rgb
+    assert mix_tone(a, b, 1.0).rgb == b.rgb
+    let mid = mix_tone(a, b, 0.5)
+    let r = ((mid.rgb >> 16u32) & 255u32).to_u8()
+    let g = ((mid.rgb >> 8u32) & 255u32).to_u8()
+    let bl = (mid.rgb & 255u32).to_u8()
+    assert r >= 60u8 && r <= 61u8
+    assert g >= 120u8 && g <= 121u8
+    assert bl >= 130u8 && bl <= 131u8
+    assert mix_tone(a, b, -1.0).rgb == a.rgb
+    assert mix_tone(a, b, 2.0).rgb == b.rgb
+}
+
+test "theme_mode_defaults_to_dark_and_round_trips" {
+    let dark = ThemeMode.Dark
+    match dark {
+        .Dark => ()
+        _ => assert false
+    }
+    let all = theme_mode_all()
+    assert all.len() == 3u64
+    assert all[0] is .Light && all[1] is .Dark && all[2] is .System
+    let i: u64 = 0u64
+    while i < all.len() {
+        let m = all[i]
+        assert ThemeMode.parse(ThemeMode.as_str(m)) == .Some(m)
+        assert theme_mode_from_index(ThemeMode.index(m)) == m
+        i = i + 1u64
+    }
+    assert ThemeMode.parse("  DARK ") == .Some(.Dark)
+    assert ThemeMode.parse("midnight") == .None
+    assert ThemeMode.parse("") == .None
+    assert encode_settings(ThemeMode.Dark) == "theme=dark\n"
+    assert parse_settings("theme=dark\n") == .Dark
+    assert parse_settings("theme = dark\n") == .Dark
+    assert parse_settings("other=1\ntheme=light\n") == .Light
+    assert parse_settings("theme=sepia\n") == .Dark
+    assert parse_settings("") == .Dark
+    assert parse_settings("theme=system\n") == .System
+    assert is_dark_for(.Dark, false)
+    assert !is_dark_for(.Light, true)
+    assert is_dark_for(.System, true)
+    assert !is_dark_for(.System, false)
+}

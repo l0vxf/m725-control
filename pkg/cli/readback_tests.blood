@@ -1,0 +1,77 @@
+namespace m725.cli
+
+// Read-back verification tests.
+
+test "readback_verdict_exact" {
+    let block = fx_read_settings()
+    let wire = block.write_bytes()
+    assert verify_settings_readback(wire, wire) == .Exact
+    let km = fx_keymap_read()
+    assert verify_keymap_readback(km.bytes, km.bytes) == .Exact
+}
+
+test "readback_verdict_allows_only_the_known_write_template_zero_difference" {
+    let block = fx_read_settings()
+    let wire = block.write_bytes()
+    let actual = block.bytes
+    let verdict = verify_settings_readback(wire, actual)
+    match verdict {
+        .OnlyWriteTemplateDiffers(diffs) => {
+            let expected = diff_bytes(wire, actual)
+            assert diffs == expected
+            assert diffs.len() == 4
+            assert diffs[0].offset == 61 && diffs[1].offset == 62 && diffs[2].offset == 70 && diffs[3].offset == 71
+            for d in diffs {
+                assert d.old == 0x03 && d.new == 0x00
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "readback_verdict_flags_any_other_difference_as_mismatch" {
+    let block = fx_read_settings()
+    block.set_preset_dpi(1, 750)?
+    let wire = block.write_bytes()
+    assert wire[25] == 0x0E && wire[26] == 0x0E
+    let actual = wire
+    actual[25] = 0x0F
+    match verify_settings_readback(wire, actual) {
+        .Mismatch(diffs) => {
+            assert diffs.len() == 1
+            assert diffs[0] == ByteDiff { offset: 25, old: 0x0E, new: 0x0F }
+        }
+        _ => assert false
+    }
+    let actual2 = wire
+    actual2[61] = 0x05
+    match verify_settings_readback(wire, actual2) {
+        .Mismatch(_) => {}
+        _ => assert false
+    }
+    let km = fx_keymap_read()
+    let expected = km.bytes
+    expected[9] = 0x13
+    expected[10] = 0x03
+    match verify_keymap_readback(expected, km.bytes) {
+        .Mismatch(diffs) => assert diffs.len() == 2
+        _ => assert false
+    }
+}
+
+test "keymap_readback_classifier_separates_exact_stale_and_unexpected" {
+    let previous = fx_keymap_read().bytes
+    let expected = previous
+    expected[9] = 0x13
+    expected[10] = 0x03
+    assert classify_keymap_readback(previous, expected, expected) == .Exact
+    assert classify_keymap_readback(previous, expected, previous) == .StaleEqualsPrevious
+    assert classify_keymap_readback(previous, previous, previous) == .Exact
+    let unexpected = previous
+    unexpected[9] = 0x10
+    unexpected[10] = 0x04
+    match classify_keymap_readback(previous, expected, unexpected) {
+        .Mismatch(diffs) => assert diffs == diff_bytes(expected, unexpected)
+        _ => assert false
+    }
+}

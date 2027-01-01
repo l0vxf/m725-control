@@ -1,0 +1,76 @@
+namespace m725.cli
+
+// Shared test fixtures (captured launch blocks). Not part of the CLI surface.
+
+priv const FX_READ86: str = "00010402000100FF000000020200010007079001FF000001000F0F20030000FF01001F1F400600FF0001002F2F800C00FFFF01004F4F0019FF00FF000000000000000000000000000000000000030A030A0100000000"
+priv const FX_KEYMAP_PREFIX: str = "100100100400100200101000100800130300A03000A03100"
+priv const FX_DESCRIPTOR: str = "AA550000202A1803012589269500E400000500000000000000000000000000000000"
+
+pub fn fx_hex(s: str) -> Vec<u8> {
+    let clean = std.text.replace(std.text.replace(std.text.replace(s, " ", ""), "\n", ""), "\r", "")
+    std.text.from_hex(clean) ?? {
+        let empty: Vec<u8> = []
+        empty
+    }
+}
+
+pub fn fx_block86(s: str) -> [u8; 86] {
+    let v = fx_hex(s)
+    let out = [0u8; 86]
+    for i in 0..v.len() {
+        out[i] = v[i]
+    }
+    out
+}
+
+pub fn fx_block126_prefix(prefix: str) -> [u8; 126] {
+    let v = fx_hex(prefix)
+    let out = [0u8; 126]
+    for i in 0..v.len() {
+        out[i] = v[i]
+    }
+    out
+}
+
+pub fn fx_descriptor() -> [u8; 34] {
+    let v = fx_hex(FX_DESCRIPTOR)
+    let out = [0u8; 34]
+    for i in 0..v.len() {
+        out[i] = v[i]
+    }
+    out
+}
+
+pub fn fx_read_settings() -> m725.protocol.SettingsBlock {
+    m725.protocol.SettingsBlock.from_bytes(fx_block86(FX_READ86))
+}
+
+pub fn fx_keymap_read() -> m725.protocol.KeyMapBlock {
+    m725.protocol.KeyMapBlock.from_bytes(fx_block126_prefix(FX_KEYMAP_PREFIX))
+}
+
+pub fn fx_sample_snapshot() -> m725.device.Snapshot {
+    m725.device.Snapshot {
+        settings: fx_read_settings()
+        keymap: fx_keymap_read()
+        descriptor: m725.protocol.DescriptorBlock.from_bytes(fx_descriptor())
+    }
+}
+
+pub fn fx_macro_library() -> Vec<m725.protocol.Macro> {
+    let ev1: Vec<m725.protocol.MacroEvent> = [
+        m725.protocol.MacroEvent.key(453, 0x04, true),
+        m725.protocol.MacroEvent.key(0, 0x04, false)
+    ]
+    let ev2: Vec<m725.protocol.MacroEvent> = [
+        m725.protocol.MacroEvent.key(125, 0x05, true),
+        m725.protocol.MacroEvent.key(1031, 0x05, false),
+        m725.protocol.MacroEvent.key(140, 0x06, true),
+        m725.protocol.MacroEvent.key(0, 0x06, false)
+    ]
+    let lib: Vec<m725.protocol.Macro> = [
+        m725.protocol.Macro { guid: "g1", name: "macro_1", events: ev1 },
+        m725.protocol.Macro { guid: "g2", name: "macro_two", events: ev2 }
+    ]
+    lib
+}

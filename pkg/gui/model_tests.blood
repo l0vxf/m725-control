@@ -1,0 +1,1324 @@
+namespace m725.gui
+
+// Model tests mirrored from crates/m725-gui/tests/model.rs, driven by the
+// shared captured baseline fixture in m725.cli.
+
+// Captured live baseline (captures/live-backup-2026-12-25.txt): same keymap
+// and descriptor as the CLI fixture, settings with Dpi2=750 and Dpi5=4050.
+priv const LIVE_SETTINGS: str = "00010402000100ff000000020200010007079001ff000001000e0e20030000ff01001f1f400600ff0001002f2f800c00ffff010050500019ff00ff000003030000000000000003030000000000030a030a0100000000"
+
+priv fn baseline_snapshot() -> m725.device.Snapshot {
+    m725.device.Snapshot {
+        settings: m725.protocol.SettingsBlock.from_bytes(m725.cli.fx_block86(LIVE_SETTINGS))
+        keymap: m725.cli.fx_keymap_read()
+        descriptor: m725.protocol.DescriptorBlock.from_bytes(m725.cli.fx_descriptor())
+    }
+}
+
+priv fn baseline_backup() -> m725.cli.Backup {
+    m725.cli.Backup.from_snapshot(baseline_snapshot())
+}
+
+priv fn draft_change_texts(d: Draft) -> Vec<str> {
+    let out: Vec<str> = []
+    let review = d.review()
+    for change in review.changes {
+        out.push(change.text.clone())
+    }
+    out
+}
+
+priv fn contains_text(texts: [str], needle: str) -> bool {
+    for t in texts {
+        if t == needle { return true }
+    }
+    false
+}
+
+priv fn result_err(r: Result<(), str>) -> str {
+    match r {
+        .Err(e) => e.clone()
+        .Ok(_) => ""
+    }
+}
+
+priv fn p0_default() -> m725.protocol.Preset {
+    m725.protocol.Preset { enabled_raw: 0, dpi_encoded: 0, dpi: .None, second_raw: 0, rgb: [0,0,0] }
+}
+
+priv fn ok(r: Result<(), str>) {
+    match r {
+        .Ok(_) => {}
+        .Err(e) => { assert false; let _ = e }
+    }
+}
+
+priv fn preset_of(r: Result<m725.protocol.Preset, m725.protocol.SettingsError>) -> m725.protocol.Preset {
+    match r {
+        .Ok(p) => p
+        .Err(_) => { assert false; p0_default() }
+    }
+}
+
+priv fn code_of(r: Result<u32, m725.protocol.KeyMapError>) -> u32 {
+    match r {
+        .Ok(c) => c
+        .Err(_) => { assert false; 0u32 }
+    }
+}
+
+priv fn encode_ok(action: m725.protocol.KeyAction) -> u32 {
+    match (try m725.protocol.encode_key_action(action)) {
+        .Ok(c) => c
+        .Err(_) => { assert false; 0u32 }
+    }
+}
+
+priv fn settings_preset_of(s: m725.protocol.SettingsBlock, index: u64) -> m725.protocol.Preset {
+    match (try s.preset(index)) {
+        .Ok(p) => p
+        .Err(_) => { assert false; p0_default() }
+    }
+}
+
+priv fn key_code_of(k: m725.protocol.KeyMapBlock, index: u64) -> u32 {
+    match (try k.code(index)) {
+        .Ok(c) => c
+        .Err(_) => { assert false; 0u32 }
+    }
+}
+
+test "fresh_draft_has_no_pending_changes" {
+    let draft = Draft.new(baseline_snapshot())
+    assert !draft.has_pending()
+    assert !draft.settings_dirty()
+    assert !draft.keymap_written()
+    assert draft.polling() == .Some(.Hz500)
+    assert draft.base_polling() == .Some(.Hz500)
+    assert draft.active_preset_index() == 2
+    assert draft.base_active_preset_index() == 2
+    let p0 = match draft.preset(0) { .Ok(p) => p, .Err(_) => { assert false; m725.protocol.Preset { enabled_raw: 0, dpi_encoded: 0, dpi: .None, second_raw: 0, rgb: [0,0,0] } } }
+    assert p0.dpi == .Some(400)
+    let p4 = match draft.preset(4) { .Ok(p) => p, .Err(_) => { assert false; p0 } }
+    assert p4.dpi == .Some(4050)
+    let code3 = draft.keymap().code(3) catch { _ => 0u32 }
+    assert code3 == 0x101000
+    let review = draft.review()
+    assert review.changes.len() == 0
+    assert !review.settings_changed
+    assert !review.keymap_written
+    assert review.settings_diffs.len() == 0
+    assert review.keymap_diffs.len() == 0
+    assert review.warnings.len() == 0
+    assert review.restore_from == .None
+}
+
+test "polling_change_is_dirty_and_summarized" {
+    let draft = Draft.new(baseline_snapshot())
+    draft.set_polling(.Hz1000)
+    assert draft.has_pending()
+    assert draft.settings_dirty()
+    assert !draft.keymap_written()
+    assert draft.settings_target() != .None
+    assert draft.polling() == .Some(.Hz1000)
+    let review = draft.review()
+    assert review.settings_changed
+    assert !review.keymap_written
+    assert review.changes.len() == 1
+    assert draft.base_polling() == .Some(.Hz500)
+    assert review.changes[0].area == .Settings
+    assert review.changes[0].text == "Polling rate: 500 Hz → 1,000 Hz"
+    assert review.settings_diffs.len() == 1
+    assert review.settings_diffs[0].offset == 11
+    assert review.settings_diffs[0].old == 0x02
+    assert review.settings_diffs[0].new == 0x03
+    assert review.keymap_diffs.len() == 0
+    draft.discard()
+    assert !draft.has_pending()
+    assert draft.polling() == .Some(.Hz500)
+}
+
+test "active_preset_enable_and_dpi_changes_are_summarized_together" {
+    let draft = Draft.new(baseline_snapshot())
+    assert result_err(draft.set_active_preset(3)) == ""
+    assert result_err(draft.set_preset_enabled(3, false)) == ""
+    assert result_err(draft.set_preset_dpi(0, 450)) == ""
+    let review = draft.review()
+    let texts = draft_change_texts(draft)
+    assert contains_text(texts, "Active stage: Dpi3 → Dpi4")
+    assert contains_text(texts, "Dpi4: enabled → disabled")
+    assert contains_text(texts, "Dpi1 DPI: 400 → 450")
+    assert review.changes.len() == 3
+    let offsets: Vec<u64> = []
+    for d in review.settings_diffs { offsets.push(d.offset) }
+    assert offsets == [12u64, 16, 17, 41]
+    assert draft.active_preset_index() == 3
+    let p3 = match draft.preset(3) { .Ok(p) => p, .Err(_) => { assert false; p0_default() } }
+    assert !p3.is_enabled()
+    let p0 = match draft.preset(0) { .Ok(p) => p, .Err(_) => p0_default() }
+    assert p0.dpi == .Some(450)
+    assert result_err(draft.set_active_preset(5)) != ""
+    assert result_err(draft.set_preset_enabled(5, false)) != ""
+    assert result_err(draft.set_preset_dpi(5, 800)) != ""
+}
+
+priv fn assert_no_experimental_wording(d: Draft) {
+    let review = d.review()
+    for change in review.changes {
+        assert !change.text.contains("experimental")
+        assert !change.text.contains("live-tested")
+    }
+    for warning in review.warnings {
+        assert !std.text.ascii_lower_str(warning).contains("experimental")
+    }
+}
+
+priv fn read_only_snapshot_unchanged(d: Draft) {
+    let base = baseline_snapshot()
+    let preset = match d.preset(0) { .Ok(p) => p, .Err(_) => p0_default() }
+    let base_preset = settings_preset_of(base.settings, 0)
+    assert preset.second_raw == base_preset.second_raw
+    assert preset.rgb == base_preset.rgb
+}
+
+test "dpi_validation_caps_at_10000_and_checks_step" {
+    assert GUI_DPI_MAX == 10000
+    let draft = Draft.new(baseline_snapshot())
+    let err = result_err(draft.set_preset_dpi(0, 425))
+    assert err.contains("multiple of 50")
+    assert preset_of(draft.preset(0)).dpi == .Some(400)
+    ok(draft.set_preset_dpi(0, 350))
+    assert preset_of(draft.preset(0)).dpi == .Some(350)
+    let review = draft.review()
+    assert review.changes.len() == 1
+    assert review.changes[0].text == "Dpi1 DPI: 400 → 350"
+    assert_no_experimental_wording(draft)
+    ok(draft.set_preset_dpi(0, 50))
+    assert preset_of(draft.preset(0)).dpi == .Some(50)
+    ok(draft.set_preset_dpi(0, 4100))
+    assert preset_of(draft.preset(0)).dpi == .Some(4100)
+    ok(draft.set_preset_dpi(0, 10000))
+    assert preset_of(draft.preset(0)).dpi == .Some(10000)
+    assert draft.review().changes[0].text.contains("400 → 10,000")
+    for rejected in [10050u32, 12800] {
+        let err = result_err(draft.set_preset_dpi(0, rejected))
+        assert err.contains("50..=10000") || std.text.ascii_lower_str(err).contains("range")
+        assert preset_of(draft.preset(0)).dpi == .Some(10000)
+    }
+    draft.discard()
+    read_only_snapshot_unchanged(draft)
+}
+
+test "restore_preset_defaults_loads_factory_presets_as_pending_edits" {
+    assert DEFAULT_PRESET_DPIS == [400u32, 800, 1600, 2400, 4000]
+    assert DEFAULT_PRESET_RGBS == [[255u8, 0, 0], [0, 0, 255], [0, 255, 0], [0, 255, 255], [255, 0, 255]]
+    assert DEFAULT_ACTIVE_PRESET == 2
+    let base = baseline_snapshot()
+    let draft = Draft.new(base)
+    ok(draft.set_active_preset(4))
+    ok(draft.set_preset_enabled(0, false))
+    ok(draft.set_preset_dpi(2, 900))
+    ok(draft.set_preset_rgb(1, [1, 2, 3]))
+    ok(draft.restore_preset_defaults())
+    assert draft.active_preset_index() == DEFAULT_ACTIVE_PRESET
+    for index in 0..5u64 {
+        let preset = preset_of(draft.preset(index))
+        let base_preset = settings_preset_of(base.settings, index)
+        assert preset.is_enabled()
+        assert preset.dpi == .Some(DEFAULT_PRESET_DPIS[index])
+        assert preset.rgb == DEFAULT_PRESET_RGBS[index]
+        assert preset.second_raw == base_preset.second_raw
+    }
+    let texts = draft_change_texts(draft)
+    assert texts.len() == 2
+    assert texts[0] == "Dpi2 DPI: 750 → 800"
+    assert texts[1] == "Dpi5 DPI: 4,050 → 4,000"
+    assert !draft.keymap_written()
+    draft.discard()
+    assert !draft.has_pending()
+    assert preset_of(draft.preset(1)).dpi == .Some(750)
+    assert preset_of(draft.preset(4)).dpi == .Some(4050)
+}
+
+test "restore_performance_defaults_loads_factory_performance_values" {
+    assert DEFAULT_POLLING == .Hz500
+    assert DEFAULT_DEBOUNCE == .Ms8
+    let sleep_defaults = default_sleep_minutes()
+    assert sleep_defaults[0] == (.BtLevel1, 3u8)
+    assert sleep_defaults[1] == (.BtLevel2, 10)
+    assert sleep_defaults[2] == (.G24Level1, 3)
+    assert sleep_defaults[3] == (.G24Level2, 10)
+
+    let draft = Draft.new(baseline_snapshot())
+    draft.set_polling(.Hz1000)
+    draft.set_debounce(.Ms12)
+    ok(draft.set_sleep_minutes(.BtLevel1, 15))
+    ok(draft.set_sleep_minutes(.BtLevel2, 30))
+    ok(draft.set_sleep_minutes(.G24Level1, 10))
+    ok(draft.set_sleep_minutes(.G24Level2, 30))
+    assert draft.has_pending()
+    ok(draft.restore_performance_defaults())
+    assert draft.polling() == .Some(.Hz500)
+    assert draft.debounce() == .Some(.Ms8)
+    for pair in default_sleep_minutes() {
+        assert draft.sleep_minutes(pair.0) == pair.1
+    }
+    assert !draft.has_pending()
+
+    let changed = baseline_snapshot()
+    changed.settings.set_polling(.Hz1000)
+    changed.settings.set_debounce(.Ms12)
+    let draft2 = Draft.new(changed)
+    ok(draft2.restore_performance_defaults())
+    let texts = draft_change_texts(draft2)
+    assert texts.len() == 2
+    assert texts[0] == "Polling rate: 1,000 Hz → 500 Hz"
+    assert texts[1] == "Debounce: 12 ms → 8 ms"
+}
+
+test "restore_button_defaults_restores_the_original_map" {
+    assert DEFAULT_KEYMAP_CODES == [0x100100u32, 0x100400, 0x100200, 0x101000, 0x100800, 0x130300, 0xA03000, 0xA03100]
+    let draft = Draft.new(baseline_snapshot())
+    ok(draft.set_key(3, 0x130300))
+    ok(draft.set_key(0, 0x100400))
+    ok(draft.set_key(8, 0x100100))
+    assert draft.keymap_written()
+    ok(draft.restore_button_defaults())
+    for record in 0..8u64 {
+        assert key_code_of(draft.keymap(), record) == DEFAULT_KEYMAP_CODES[record]
+    }
+    for record in 8..m725.protocol.KEYMAP_RECORDS {
+        assert key_code_of(draft.keymap(), record) == 0
+    }
+    assert !draft.has_pending()
+
+    let changed = baseline_snapshot()
+    changed.keymap.set_code(3, 0x130300) catch { _ => { assert false } }
+    let draft2 = Draft.new(changed)
+    ok(draft2.restore_button_defaults())
+    assert key_code_of(draft2.keymap(), 3) == 0x101000
+    let texts = draft_change_texts(draft2)
+    assert texts.len() == 1
+    assert texts[0] == "Button 3 (Forward side button): DPI Cycle → Forward"
+    let review = draft2.review()
+    let warned = false
+    for w in review.warnings { if w.contains("read-back") { warned = true } }
+    assert warned
+    draft2.discard()
+    assert key_code_of(draft2.keymap(), 3) == 0x130300
+}
+
+test "restore_all_defaults_covers_every_mouse_setting" {
+    let draft = Draft.new(baseline_snapshot())
+    draft.set_polling(.Hz250)
+    draft.set_debounce(.Ms12)
+    ok(draft.set_sleep_minutes(.BtLevel2, 30))
+    ok(draft.set_active_preset(0))
+    ok(draft.set_preset_dpi(0, 350))
+    ok(draft.set_preset_enabled(4, false))
+    ok(draft.set_preset_rgb(3, [1, 2, 3]))
+    ok(draft.set_key(3, 0x130300))
+    ok(draft.set_key(8, 0x100100))
+    ok(draft.restore_all_defaults())
+    assert draft.polling() == .Some(.Hz500)
+    assert draft.debounce() == .Some(.Ms8)
+    assert draft.sleep_minutes(.BtLevel2) == 10
+    assert draft.active_preset_index() == 2
+    assert preset_of(draft.preset(0)).dpi == .Some(400)
+    assert preset_of(draft.preset(3)).rgb == [0u8, 255, 255]
+    assert preset_of(draft.preset(4)).is_enabled()
+    assert key_code_of(draft.keymap(), 3) == 0x101000
+    assert key_code_of(draft.keymap(), 8) == 0
+    let texts = draft_change_texts(draft)
+    assert texts.len() == 2
+    assert texts[0] == "Dpi2 DPI: 750 → 800"
+    assert texts[1] == "Dpi5 DPI: 4,050 → 4,000"
+    assert_no_experimental_wording(draft)
+}
+
+test "restoring_defaults_on_a_default_mouse_changes_nothing" {
+    let base = baseline_snapshot()
+    let draft = Draft.new(base)
+    ok(draft.restore_all_defaults())
+    let default_snapshot = m725.device.Snapshot {
+        settings: draft.settings()
+        keymap: draft.keymap()
+        descriptor: base.descriptor
+    }
+    assert settings_preset_of(default_snapshot.settings, 1).dpi == .Some(800)
+    assert settings_preset_of(default_snapshot.settings, 4).dpi == .Some(4000)
+    let clean = Draft.new(default_snapshot)
+    ok(clean.restore_preset_defaults())
+    ok(clean.restore_performance_defaults())
+    ok(clean.restore_button_defaults())
+    ok(clean.restore_all_defaults())
+    assert !clean.has_pending()
+    assert clean.review().changes.len() == 0
+}
+
+test "rgb_applies_directly_and_is_summarized" {
+    let draft = Draft.new(baseline_snapshot())
+    ok(draft.set_preset_rgb(2, [255, 0, 0]))
+    assert preset_of(draft.preset(2)).rgb == [255u8, 0, 0]
+    assert draft.settings_dirty()
+    let review = draft.review()
+    assert review.changes.len() == 1
+    assert review.changes[0].area == .Settings
+    assert review.changes[0].text == "Dpi3 LED: #00FF00 → #FF0000"
+    let offsets: Vec<u64> = []
+    for d in review.settings_diffs { offsets.push(d.offset) }
+    assert offsets == [38u64, 39]
+    assert_no_experimental_wording(draft)
+    assert result_err(draft.set_preset_rgb(5, [1, 2, 3])) != ""
+    ok(draft.set_preset_rgb(2, [0, 255, 0]))
+    assert !draft.has_pending()
+}
+
+test "keymap_edits_allow_known_codes_and_reject_unknown" {
+    let draft = Draft.new(baseline_snapshot())
+    ok(draft.set_key(3, 0x130300))
+    assert draft.keymap_written()
+    assert !draft.settings_dirty()
+    assert draft.keymap_target() != .None
+    assert key_code_of(draft.keymap(), 3) == 0x130300
+    let review = draft.review()
+    assert review.keymap_written
+    assert !review.settings_changed
+    assert review.changes.len() == 1
+    assert review.changes[0].area == .Buttons
+    assert review.changes[0].text == "Button 3 (Forward side button): Forward → DPI Cycle"
+    assert review.keymap_diffs.len() == 2
+    assert review.keymap_diffs[0].offset == 9
+    assert review.keymap_diffs[0].old == 0x10
+    assert review.keymap_diffs[0].new == 0x13
+    assert review.keymap_diffs[1].offset == 10
+    assert review.keymap_diffs[1].old == 0x10
+    assert review.keymap_diffs[1].new == 0x03
+    let warned = false
+    for w in review.warnings { if std.text.ascii_lower_str(w).contains("read-back") { warned = true } }
+    assert warned
+    ok(draft.set_key(3, 0x100200))
+    assert draft.review().changes[0].text == "Button 3 (Forward side button): Forward → Right click"
+    ok(draft.set_key(3, 0x100800))
+    assert draft.review().changes[0].text == "Button 3 (Forward side button): Forward → Back"
+    assert_no_experimental_wording(draft)
+    let err = result_err(draft.set_key(1, 0x123456))
+    assert std.text.ascii_lower_str(err).contains("unknown")
+    assert key_code_of(draft.keymap(), 1) == 0x100400
+    let err2 = result_err(draft.set_key(42, 0x130300))
+    assert std.text.ascii_lower_str(err2).contains("record")
+    ok(draft.set_key(3, 0x101000))
+    assert !draft.keymap_written()
+    assert !draft.has_pending()
+}
+
+test "changing_primary_left_click_warns" {
+    let draft = Draft.new(baseline_snapshot())
+    ok(draft.set_key(0, 0x130300))
+    let review = draft.review()
+    let warned = false
+    for w in review.warnings {
+        if w.contains("Record 0") && std.text.ascii_lower_str(w).contains("left click") { warned = true }
+    }
+    assert warned
+}
+
+test "restore_backup_always_rewrites_keymap_even_when_equal" {
+    let base = baseline_snapshot()
+    let backup = baseline_backup()
+    let draft = Draft.from_backup(base, backup, "captures/live-backup-2026-12-25.txt")
+    assert draft.has_pending()
+    assert !draft.settings_dirty()
+    assert draft.keymap_written()
+    let review = draft.review()
+    assert review.keymap_written
+    assert !review.settings_changed
+    assert review.restore_from == .Some("captures/live-backup-2026-12-25.txt")
+    assert review.settings_diffs.len() == 0
+    assert review.keymap_diffs.len() == 0
+    let rewrite = false
+    for c in review.changes { if std.text.ascii_lower_str(c.text).contains("rewrite") { rewrite = true } }
+    assert rewrite
+    let warned = false
+    for w in review.warnings { if std.text.ascii_lower_str(w).contains("read-back") { warned = true } }
+    assert warned
+
+    let changed = backup
+    changed.settings.set_active_preset(3) catch { _ => { assert false } }
+    let draft2 = Draft.from_backup(base, changed, "changed.txt")
+    let review2 = draft2.review()
+    assert review2.settings_changed
+    assert review2.keymap_written
+    assert review2.settings_diffs.len() == 1
+    assert review2.settings_diffs[0].offset == 12
+    let saw_stage = false
+    for c in review2.changes { if c.text == "Active stage: Dpi3 → Dpi4" { saw_stage = true } }
+    assert saw_stage
+    assert draft2.keymap().bytes == changed.keymap.bytes
+    assert draft2.previous_keymap().bytes == base.keymap.bytes
+}
+
+test "pure_label_and_format_helpers" {
+    assert format_thousands(400) == "400"
+    assert format_thousands(1000) == "1,000"
+    assert format_thousands(4050) == "4,050"
+    assert format_thousands(12800) == "12,800"
+    assert key_code_display(0x100100) == "Left click"
+    assert key_code_display(0x100400) == "Middle click"
+    assert key_code_display(0x100200) == "Right click"
+    assert key_code_display(0x101000) == "Forward"
+    assert key_code_display(0x100800) == "Back"
+    assert key_code_display(0x130300) == "DPI Cycle"
+    assert key_code_display(0xA03000) == "Unknown"
+    assert record_physical_label(0) == "Left click"
+    assert record_physical_label(3) == "Forward side button"
+    assert record_physical_label(4) == "Back side button"
+    assert record_physical_label(5) == "DPI cycle button"
+    assert record_physical_label(6) == "Record 6"
+    assert record_physical_label(9) == "Record 9"
+    assert rgb_hex([0, 255, 0]) == "#00FF00"
+    assert rgb_hex([255, 128, 0]) == "#FF8000"
+}
+
+test "fresh_draft_reads_debounce_and_sleep_fields" {
+    let draft = Draft.new(baseline_snapshot())
+    assert draft.debounce() == .Some(.Ms8)
+    assert draft.base_debounce() == .Some(.Ms8)
+    assert draft.sleep_minutes(.BtLevel1) == 3
+    assert draft.base_sleep_minutes(.BtLevel1) == 3
+    assert draft.sleep_minutes(.BtLevel2) == 10
+    assert draft.base_sleep_minutes(.BtLevel2) == 10
+    assert draft.sleep_minutes(.G24Level1) == 3
+    assert draft.base_sleep_minutes(.G24Level1) == 3
+    assert draft.sleep_minutes(.G24Level2) == 10
+    assert draft.base_sleep_minutes(.G24Level2) == 10
+    let review = draft.review()
+    assert review.changes.len() == 0
+    assert !review.settings_changed
+    assert review.settings_diffs.len() == 0
+}
+
+test "debounce_and_sleep_changes_are_summarized_without_opt_in" {
+    let draft = Draft.new(baseline_snapshot())
+    draft.set_debounce(.Ms12)
+    ok(draft.set_sleep_minutes(.BtLevel2, 30))
+    ok(draft.set_sleep_minutes(.G24Level2, 15))
+    assert draft.debounce() == .Some(.Ms12)
+    assert draft.base_debounce() == .Some(.Ms8)
+    assert draft.sleep_minutes(.BtLevel2) == 30
+    assert draft.base_sleep_minutes(.BtLevel2) == 10
+    assert draft.sleep_minutes(.G24Level2) == 15
+    assert draft.base_sleep_minutes(.G24Level2) == 10
+    assert draft.has_pending()
+    assert draft.settings_dirty()
+    assert !draft.keymap_written()
+    let review = draft.review()
+    assert review.settings_changed
+    assert !review.keymap_written
+    assert review.warnings.len() == 0
+    let texts = draft_change_texts(draft)
+    assert texts.len() == 3
+    assert texts[0] == "Debounce: 8 ms → 12 ms"
+    assert texts[1] == "Sleep Bluetooth Level 2: 10 min → 30 min"
+    assert texts[2] == "Sleep 2.4G Level 2: 10 min → 15 min"
+    for c in review.changes { assert c.area == .Settings }
+    let diffs: Vec<(u64, u8, u8)> = []
+    for d in review.settings_diffs { diffs.push((d.offset, d.old, d.new)) }
+    assert diffs.len() == 3
+    assert diffs[0] == (78u64, 10u8, 30u8)
+    assert diffs[1] == (80u64, 10u8, 15u8)
+    assert diffs[2] == (81u64, 0x01u8, 0x02u8)
+    assert review.keymap_diffs.len() == 0
+    assert_no_experimental_wording(draft)
+    draft.discard()
+    assert !draft.has_pending()
+    assert draft.debounce() == .Some(.Ms8)
+    assert draft.sleep_minutes(.BtLevel2) == 10
+    assert draft.sleep_minutes(.G24Level2) == 10
+}
+
+test "uncaptured_sleep_options_apply_directly_and_preserve_raw_values" {
+    let draft = Draft.new(baseline_snapshot())
+    let base_settings = draft.settings().bytes
+    ok(draft.set_sleep_minutes(.G24Level1, 15))
+    assert draft.sleep_minutes(.G24Level1) == 15
+    assert draft.base_sleep_minutes(.G24Level1) == 3
+    let review = draft.review()
+    assert review.changes.len() == 1
+    assert review.changes[0].area == .Settings
+    assert review.changes[0].text == "Sleep 2.4G Level 1: 3 min → 15 min"
+    assert review.settings_diffs.len() == 1
+    assert review.settings_diffs[0].offset == 79
+    assert review.settings_diffs[0].old == 3
+    assert review.settings_diffs[0].new == 15
+    assert_no_experimental_wording(draft)
+    ok(draft.set_sleep_minutes(.G24Level1, 3))
+    assert !draft.has_pending()
+    ok(draft.set_sleep_minutes(.BtLevel1, 1))
+    assert draft.sleep_minutes(.BtLevel1) == 1
+    let texts = draft_change_texts(draft)
+    assert texts.len() == 1
+    assert texts[0] == "Sleep Bluetooth Level 1: 3 min → 1 min"
+    ok(draft.set_sleep_minutes(.BtLevel1, 3))
+    assert !draft.has_pending()
+    ok(draft.set_sleep_minutes(.G24Level2, 30))
+    assert draft.sleep_minutes(.G24Level2) == 30
+    ok(draft.set_sleep_minutes(.G24Level2, 10))
+    assert draft.settings().bytes == base_settings
+    let err = result_err(draft.set_sleep_minutes(.G24Level1, 7))
+    assert err.contains("not an option for 2.4G Level 1")
+    assert err.contains("options are")
+    assert draft.sleep_minutes(.G24Level1) == 3
+    assert !draft.has_pending()
+
+    let snapshot = baseline_snapshot()
+    let mutated = snapshot.settings.bytes
+    mutated[79] = 7
+    snapshot.settings = m725.protocol.SettingsBlock.from_bytes(mutated)
+    let raw_draft = Draft.new(snapshot)
+    assert raw_draft.sleep_minutes(.G24Level1) == 7
+    assert raw_draft.base_sleep_minutes(.G24Level1) == 7
+    raw_draft.set_polling(.Hz1000)
+    raw_draft.set_debounce(.Ms6)
+    assert raw_draft.settings().bytes[79] == 7
+    let raw_texts = draft_change_texts(raw_draft)
+    for t in raw_texts { assert !t.contains("Sleep") }
+    let raw_review = raw_draft.review()
+    for d in raw_review.settings_diffs { assert d.offset != 79 }
+    ok(raw_draft.set_sleep_minutes(.G24Level1, 3))
+    let r2 = raw_draft.review()
+    let sleep_text = ""
+    for c in r2.changes {
+        if c.text.starts_with("Sleep 2.4G Level 1") { sleep_text = c.text.clone() }
+    }
+    assert sleep_text == "Sleep 2.4G Level 1: 7 min (unlisted, preserved) → 3 min"
+    assert_no_experimental_wording(raw_draft)
+}
+
+test "restore_draft_with_unlisted_sleep_target_is_plain_preserved" {
+    let base = baseline_snapshot()
+    let backup = baseline_backup()
+    let bytes = backup.settings.bytes
+    bytes[79] = 7
+    backup.settings = m725.protocol.SettingsBlock.from_bytes(bytes)
+    let draft = Draft.from_backup(base, backup, "unlisted-sleep.txt")
+    let review = draft.review()
+    let line = ""
+    for c in review.changes {
+        if c.text.starts_with("Sleep 2.4G Level 1") { line = c.text.clone() }
+    }
+    assert line == "Sleep 2.4G Level 1: 3 min → 7 min (unlisted, preserved)"
+    assert_no_experimental_wording(draft)
+
+    let base2 = baseline_snapshot()
+    let base_bytes = base2.settings.bytes
+    base_bytes[79] = 7
+    base2.settings = m725.protocol.SettingsBlock.from_bytes(base_bytes)
+    let same = Draft.from_backup(base2, backup, "same.txt")
+    let same_review = same.review()
+    for c in same_review.changes { assert !c.text.contains("Sleep") }
+}
+
+priv fn key_named(name: str) -> m725.protocol.KeyboardKey {
+    match m725.protocol.keyboard_key_by_name(name) {
+        .Some(k) => k.clone()
+        .None => { assert false; m725.protocol.KeyboardKey { usage: 0, name: "", label: "" } }
+    }
+}
+
+priv fn mods_from_bits(bits: u8) -> m725.protocol.KeyboardModifiers {
+    match m725.protocol.KeyboardModifiers.from_bits(bits) {
+        .Some(m) => m
+        .None => { assert false; m725.protocol.MOD_CTRL }
+    }
+}
+
+test "typed_actions_set_fixed_fire_keyboard_and_new_fixed_codes" {
+    let baseline = baseline_snapshot()
+    let key_a = key_named("a")
+    let key_b = key_named("b")
+    for fixed in m725.protocol.FIXED_ACTIONS {
+        let draft = Draft.new(baseline)
+        let before = draft.keymap().bytes
+        ok(draft.set_action(3, m725.protocol.KeyAction.Fixed(fixed)))
+        assert key_code_of(draft.keymap(), 3) == m725.protocol.FixedAction.code(fixed)
+        if fixed == .Forward {
+            assert !draft.has_pending()
+            assert draft.keymap().bytes == before
+            assert draft.review().changes.len() == 0
+        } else {
+            assert draft.keymap_written()
+            let review = draft.review()
+            assert review.changes[0].text == "Button 3 (Forward side button): Forward → ${m725.protocol.FixedAction.display(fixed)}"
+            assert review.keymap_diffs.len() > 0
+            assert_no_experimental_wording(draft)
+        }
+    }
+    let draft = Draft.new(baseline)
+    ok(draft.set_key(3, m725.protocol.FixedAction.code(.PlayPause)))
+    assert key_code_of(draft.keymap(), 3) == 0x30CD00
+    assert draft.review().changes[0].text == "Button 3 (Forward side button): Forward → Play/Pause"
+
+    let fires: [(u8, u8, str); 4] = [
+        (50, 2, "Fire 50 ms / 2 keys"),
+        (10, 3, "Fire 10 ms / 3 keys"),
+        (25, 4, "Fire 25 ms / 4 keys"),
+        (100, 5, "Fire 100 ms / 5 keys"),
+    ]
+    for pair in fires {
+        let d = Draft.new(baseline)
+        ok(d.set_fire(3, pair.0, pair.1))
+        let expected = encode_ok(m725.protocol.KeyAction.Fire { interval_ms: pair.0, count: pair.1 })
+        assert key_code_of(d.keymap(), 3) == expected
+        assert d.review().changes[0].text == "Button 3 (Forward side button): Forward → ${pair.2}"
+        assert_no_experimental_wording(d)
+    }
+    let key_q = key_named("q")
+    let ctrl = m725.protocol.MOD_CTRL
+    let shift = m725.protocol.MOD_SHIFT
+    let alt = m725.protocol.MOD_ALT
+    let win = m725.protocol.MOD_WIN
+    let cases: [(m725.protocol.KeyboardModifiers, m725.protocol.KeyboardKey, str); 7] = [
+        (mods_from_bits(0), key_a.clone(), "Keyboard A"),
+        (ctrl, key_b.clone(), "Keyboard Ctrl + B"),
+        (shift, key_b.clone(), "Keyboard Shift + B"),
+        (alt, key_b.clone(), "Keyboard Alt + B"),
+        (mods_from_bits(0), key_q.clone(), "Keyboard Q"),
+        (ctrl.union(shift), key_b.clone(), "Keyboard Ctrl + Shift + B"),
+        (win, key_b.clone(), "Keyboard Win + B"),
+    ]
+    for case in cases {
+        let d = Draft.new(baseline)
+        ok(d.set_keyboard(3, case.0, case.1.clone()))
+        let expected = encode_ok(m725.protocol.KeyAction.Keyboard { modifiers: case.0, key: case.1.clone() })
+        assert key_code_of(d.keymap(), 3) == expected
+        assert d.review().changes[0].text == "Button 3 (Forward side button): Forward → ${case.2}"
+        assert_no_experimental_wording(d)
+    }
+    let noop = Draft.new(baseline)
+    ok(noop.set_fire(3, 50, 2))
+    let once = noop.keymap().bytes
+    ok(noop.set_fire(3, 50, 2))
+    assert noop.keymap().bytes == once
+    assert noop.review().changes.len() == 1
+    let target_before = noop.keymap().bytes
+    for bad in [0u32, 0x123456, 0xA03000, 0xA03100, 0x140000, 0x143200, 0x140032, 0x200000, 0x200066] {
+        let err = result_err(noop.set_key(3, bad))
+        assert std.text.ascii_lower_str(err).contains("unknown")
+        assert noop.keymap().bytes == target_before
+    }
+    let err1 = result_err(noop.set_fire(3, 0, 2))
+    assert std.text.ascii_lower_str(err1).contains("interval") && std.text.ascii_lower_str(err1).contains("zero")
+    let err2 = result_err(noop.set_fire(3, 50, 0))
+    assert std.text.ascii_lower_str(err2).contains("count") && std.text.ascii_lower_str(err2).contains("zero")
+    let bad_key = m725.protocol.KeyboardKey { usage: 0x66, name: "unsupported", label: "Unsupported" }
+    let err3 = result_err(noop.set_keyboard(3, ctrl, bad_key))
+    assert std.text.ascii_lower_str(err3).contains("usage")
+    assert noop.keymap().bytes == target_before
+}
+
+test "review_labels_and_warnings_use_plain_names" {
+    let baseline = baseline_snapshot()
+    let draft = Draft.new(baseline)
+    let fixed_cases: [(u64, m725.protocol.FixedAction, str); 7] = [
+        (8, .PlayPause, "Play/Pause"),
+        (9, .VolumePlus, "Volume +"),
+        (10, .Sleep, "Sleep"),
+        (11, .WakeUp, "Wake Up"),
+        (12, .Power, "Power"),
+        (13, .Copy, "Copy"),
+        (14, .Undo, "Undo"),
+    ]
+    for case in fixed_cases {
+        ok(draft.set_action(case.0, m725.protocol.KeyAction.Fixed(case.1)))
+        assert key_action_display(case.1.code()) == case.2
+    }
+    let texts = draft_change_texts(draft)
+    assert texts.len() == 7
+    assert texts[0] == "Button 8 (Record 8): Empty → Play/Pause"
+    assert texts[1] == "Button 9 (Record 9): Empty → Volume +"
+    assert texts[2] == "Button 10 (Record 10): Empty → Sleep"
+    assert texts[3] == "Button 11 (Record 11): Empty → Wake Up"
+    assert texts[4] == "Button 12 (Record 12): Empty → Power"
+    assert texts[5] == "Button 13 (Record 13): Empty → Copy"
+    assert texts[6] == "Button 14 (Record 14): Empty → Undo"
+    assert_no_experimental_wording(draft)
+
+    let d2 = Draft.new(baseline)
+    ok(d2.set_fire(3, 50, 2))
+    ok(d2.set_keyboard(5, m725.protocol.MOD_CTRL, key_named("b")))
+    let r2 = d2.review()
+    assert r2.changes[0].text == "Button 3 (Forward side button): Forward → Fire 50 ms / 2 keys"
+    assert r2.changes[1].text == "Button 5 (DPI cycle button): DPI Cycle → Keyboard Ctrl + B"
+
+    let d3 = Draft.new(baseline)
+    ok(d3.set_action(3, m725.protocol.KeyAction.Fixed(.Back)))
+    ok(d3.set_action(4, m725.protocol.KeyAction.Fixed(.RightClick)))
+    ok(d3.set_action(5, m725.protocol.KeyAction.Fixed(.MiddleClick)))
+    let r3 = d3.review()
+    assert r3.changes[0].text == "Button 3 (Forward side button): Forward → Back"
+    assert r3.changes[1].text == "Button 4 (Back side button): Back → Right click"
+    assert r3.changes[2].text == "Button 5 (DPI cycle button): DPI Cycle → Middle click"
+    assert_no_experimental_wording(d3)
+
+    let d4 = Draft.new(baseline)
+    ok(d4.set_fire(3, 100, 5))
+    ok(d4.set_keyboard(4, m725.protocol.MOD_WIN, key_named("b")))
+    ok(d4.set_sleep_minutes(.G24Level1, 15))
+    let r4 = d4.review()
+    let t4 = draft_change_texts(d4)
+    assert contains_text(t4, "Sleep 2.4G Level 1: 3 min → 15 min")
+    assert contains_text(t4, "Button 3 (Forward side button): Forward → Fire 100 ms / 5 keys")
+    assert contains_text(t4, "Button 4 (Back side button): Back → Keyboard Win + B")
+    assert_no_experimental_wording(d4)
+    for w in r4.warnings { assert std.text.ascii_lower_str(w).contains("read-back") }
+
+    let backup = baseline_backup()
+    backup.keymap.set_code(3, 0x123456) catch { _ => { assert false } }
+    let d5 = Draft.from_backup(baseline, backup, "unknown-target.txt")
+    let r5 = d5.review()
+    let line5 = ""
+    for c in r5.changes { if c.text.starts_with("Button 3") { line5 = c.text.clone() } }
+    assert line5 == "Button 3 (Forward side button): Forward → 0x123456 (unknown)"
+    assert_no_experimental_wording(d5)
+
+    let macro_backup = baseline_backup()
+    macro_backup.keymap.set_code(3, 0xA03000) catch { _ => { assert false } }
+    let d6 = Draft.from_backup(baseline, macro_backup, "macro-target.txt")
+    assert d6.review().changes[0].text == "Button 3 (Forward side button): Forward → 0xA03000 (unknown)"
+
+    let d7 = Draft.new(baseline)
+    ok(d7.set_key(0, m725.protocol.FixedAction.code(.DpiCycle)))
+    let r7 = d7.review()
+    let saw_readback = false
+    let saw_left = false
+    for w in r7.warnings {
+        if w == "Button-map read-back is unreliable on this mouse: after a write the mapping takes effect and persists, but the mouse keeps returning the previous block. Read-back cannot confirm the new mapping — verify by pressing the button." { saw_readback = true }
+        if w == "Record 0 is normally Left click. Changing it may leave no button mapped to left click; make sure another button is assigned Left click before applying." { saw_left = true }
+    }
+    assert saw_readback
+    assert saw_left
+    assert r7.warnings.len() == 2
+    assert_no_experimental_wording(d7)
+}
+
+test "format_helpers_label_new_actions_and_protocol_support_metadata" {
+    let key_a = key_named("a")
+    let key_b = key_named("b")
+    let key_q = key_named("q")
+    let no_mods = mods_from_bits(0)
+    let ctrl_b = encode_ok(m725.protocol.KeyAction.Keyboard { modifiers: m725.protocol.MOD_CTRL, key: key_b.clone() })
+    let none_a = encode_ok(m725.protocol.KeyAction.Keyboard { modifiers: no_mods, key: key_a.clone() })
+    let shift_b = encode_ok(m725.protocol.KeyAction.Keyboard { modifiers: m725.protocol.MOD_SHIFT, key: key_b.clone() })
+    let alt_b = encode_ok(m725.protocol.KeyAction.Keyboard { modifiers: m725.protocol.MOD_ALT, key: key_b.clone() })
+    let q_plain = encode_ok(m725.protocol.KeyAction.Keyboard { modifiers: no_mods, key: key_q.clone() })
+    let win_b = encode_ok(m725.protocol.KeyAction.Keyboard { modifiers: m725.protocol.MOD_WIN, key: key_b.clone() })
+    let all_bits = m725.protocol.MOD_CTRL.union(m725.protocol.MOD_SHIFT).union(m725.protocol.MOD_ALT).union(m725.protocol.MOD_WIN)
+    let all_mods_b = encode_ok(m725.protocol.KeyAction.Keyboard { modifiers: all_bits, key: key_b.clone() })
+    let fire_captured = encode_ok(m725.protocol.KeyAction.Fire { interval_ms: 50, count: 2 })
+    let fire_custom = encode_ok(m725.protocol.KeyAction.Fire { interval_ms: 100, count: 3 })
+    assert key_action_display(0) == "Unassigned"
+    assert key_action_support(0) == .None
+    assert key_action_change_label(0) == "Empty"
+    assert key_code_display(0) == "Unknown"
+    let fixed_cases: [(u32, str, m725.protocol.Support); 22] = [
+        (0x100100, "Left click", .Confirmed),
+        (0x100400, "Middle click", .LiveTested),
+        (0x100200, "Right click", .LiveTested),
+        (0x100800, "Back", .LiveTested),
+        (0x101000, "Forward", .Confirmed),
+        (0x130300, "DPI Cycle", .Confirmed),
+        (0x30CD00, "Play/Pause", .Confirmed),
+        (0x30E900, "Volume +", .Confirmed),
+        (0x400100, "Sleep", .Confirmed),
+        (0x400200, "Wake Up", .Confirmed),
+        (0x400400, "Power", .Confirmed),
+        (0x201012, "Open", .Experimental),
+        (0x201011, "New", .Experimental),
+        (0x20101D, "Undo", .Confirmed),
+        (0x201016, "Save", .Experimental),
+        (0x201006, "Copy", .Confirmed),
+        (0x20101B, "Cut", .Experimental),
+        (0x201019, "Paste", .Experimental),
+        (0x201009, "Find", .Experimental),
+        (0x201004, "Select All", .Experimental),
+        (0x20102D, "Zoom Out", .Experimental),
+        (0x20102E, "Zoom In", .Experimental),
+    ]
+    for case in fixed_cases {
+        assert key_action_display(case.0) == case.1
+        assert key_action_support(case.0) == .Some(case.2)
+        assert key_action_change_label(case.0) == case.1
+        assert key_code_display(case.0) == case.1
+    }
+    assert key_action_display(fire_captured) == "Fire 50 ms / 2 keys"
+    assert key_action_support(fire_captured) == .Some(.Confirmed)
+    assert key_action_change_label(fire_captured) == "Fire 50 ms / 2 keys"
+    assert key_code_display(fire_captured) == "Unknown"
+    assert key_action_display(fire_custom) == "Fire 100 ms / 3 keys"
+    assert key_action_support(fire_custom) == .Some(.Experimental)
+    assert key_action_change_label(fire_custom) == "Fire 100 ms / 3 keys"
+    assert key_code_display(fire_custom) == "Unknown"
+    let kb_cases: [(u32, str, m725.protocol.Support); 7] = [
+        (none_a, "Keyboard A", .Confirmed),
+        (ctrl_b, "Keyboard Ctrl + B", .Confirmed),
+        (shift_b, "Keyboard Shift + B", .Confirmed),
+        (alt_b, "Keyboard Alt + B", .Confirmed),
+        (q_plain, "Keyboard Q", .Experimental),
+        (win_b, "Keyboard Win + B", .Experimental),
+        (all_mods_b, "Keyboard Ctrl + Shift + Alt + Win + B", .Experimental),
+    ]
+    for case in kb_cases {
+        assert key_action_display(case.0) == case.1
+        assert key_action_support(case.0) == .Some(case.2)
+        assert key_action_change_label(case.0) == case.1
+        assert key_code_display(case.0) == "Unknown"
+    }
+    for code in [0x123456u32, 0xA03000, 0xA03100, 0x140000, 0x200000, 0x200066] {
+        assert key_action_display(code) == "Unknown"
+        assert key_action_support(code) == .None
+        assert key_action_change_label(code) == "0x${std.text.fmt_hex_u64_upper(code.to_u64(), 6)} (unknown)"
+        assert key_code_display(code) == "Unknown"
+    }
+}
+
+test "typed_action_validation_preserves_unknown_keys_and_backup_bytes" {
+    let snapshot = baseline_snapshot()
+    let baseline_settings = snapshot.settings.bytes
+    let baseline_keymap = snapshot.keymap.bytes
+    let backup = baseline_backup()
+    assert backup.keymap.bytes[18] == 0xA0 && backup.keymap.bytes[19] == 0x30 && backup.keymap.bytes[20] == 0x00
+    assert backup.keymap.bytes[21] == 0xA0 && backup.keymap.bytes[22] == 0x31 && backup.keymap.bytes[23] == 0x00
+    let draft = Draft.new(snapshot)
+    assert key_code_of(draft.keymap(), 6) == 0xA03000
+    assert key_code_of(draft.keymap(), 7) == 0xA03100
+    assert draft.keymap().bytes[18] == 0xA0 && draft.keymap().bytes[21] == 0xA0
+    draft.set_polling(.Hz1000)
+    draft.set_debounce(.Ms6)
+    ok(draft.set_sleep_minutes(.BtLevel1, 15))
+    ok(draft.set_action(3, m725.protocol.KeyAction.Fixed(.PlayPause)))
+    ok(draft.set_fire(4, 50, 2))
+    ok(draft.set_keyboard(5, m725.protocol.MOD_CTRL, key_named("b")))
+    ok(draft.set_key(9, 0x130300))
+    assert draft.keymap().bytes[18] == 0xA0 && draft.keymap().bytes[21] == 0xA0
+    assert key_code_of(draft.keymap(), 6) == 0xA03000
+    assert key_code_of(draft.keymap(), 7) == 0xA03100
+    let review = draft.review()
+    for d in review.keymap_diffs {
+        assert d.offset < 18 || d.offset >= 24
+    }
+    assert_no_experimental_wording(draft)
+    let before = draft.keymap().bytes
+    for bad in [0x123456u32, 0xA03001, 0xA031FF] {
+        let err = result_err(draft.set_key(6, bad))
+        assert err.contains("unknown")
+        assert draft.keymap().bytes == before
+    }
+    for index in [42u64, 43, 99] {
+        assert result_err(draft.set_action(index, m725.protocol.KeyAction.Fixed(.Copy))).contains("record")
+        assert result_err(draft.set_key(index, m725.protocol.FixedAction.code(.Copy))).contains("record")
+        assert result_err(draft.set_fire(index, 50, 2)).contains("record")
+        assert result_err(draft.set_keyboard(index, m725.protocol.MOD_CTRL, key_named("b"))).contains("record")
+    }
+    draft.discard()
+    assert !draft.has_pending()
+    assert !draft.settings_dirty()
+    assert !draft.keymap_dirty()
+    assert !draft.keymap_written()
+    assert draft.settings().bytes == baseline_settings
+    assert draft.keymap().bytes == baseline_keymap
+    let r2 = draft.review()
+    assert r2.changes.len() == 0
+    assert r2.settings_diffs.len() == 0
+    assert r2.keymap_diffs.len() == 0
+    assert r2.warnings.len() == 0
+}
+
+test "factory_default_backup_matches_draft_restore_all_defaults" {
+    let custom = baseline_backup()
+    custom.settings.set_polling(.Hz1000)
+    custom.settings.set_debounce(.Ms12)
+    custom.settings.set_active_preset(0) catch { _ => { assert false } }
+    for index in 0..m725.protocol.PRESET_COUNT {
+        custom.settings.set_preset_enabled(index, false) catch { _ => { assert false } }
+        custom.settings.set_preset_dpi(index, 1200) catch { _ => { assert false } }
+        custom.settings.set_preset_rgb(index, [9, 8, 7]) catch { _ => { assert false } }
+    }
+    custom.settings.set_sleep_minutes(.G24Level1, 5) catch { _ => { assert false } }
+    custom.keymap.set_code(0, 0x30CD00) catch { _ => { assert false } }
+    custom.keymap.set_code(8, 0x200004) catch { _ => { assert false } }
+    let snap = m725.device.Snapshot { settings: custom.settings, keymap: custom.keymap, descriptor: custom.descriptor }
+    let draft = Draft.new(snap)
+    ok(draft.restore_all_defaults())
+    let expected = m725.cli.Backup { settings: draft.settings(), keymap: draft.keymap(), descriptor: custom.descriptor }
+    let reset = factory_default_backup(custom)
+    assert reset == expected
+    assert reset.descriptor == custom.descriptor
+    assert reset.settings.polling() == .Some(DEFAULT_POLLING)
+    assert reset.settings.debounce() == .Some(DEFAULT_DEBOUNCE)
+    assert reset.settings.active_preset_index() == DEFAULT_ACTIVE_PRESET
+    for index in 0..m725.protocol.PRESET_COUNT {
+        let preset = settings_preset_of(reset.settings, index)
+        assert preset.is_enabled()
+        assert preset.dpi == .Some(DEFAULT_PRESET_DPIS[index])
+        assert preset.rgb == DEFAULT_PRESET_RGBS[index]
+    }
+    for pair in default_sleep_minutes() {
+        assert reset.settings.sleep_minutes(pair.0) == pair.1
+    }
+    for record in 0..m725.protocol.KEYMAP_RECORDS {
+        let code = if record < 8 { DEFAULT_KEYMAP_CODES[record] } else { 0u32 }
+        assert key_code_of(reset.keymap, record) == code
+    }
+    let factory = factory_default_backup(custom)
+    assert factory_default_backup(factory) == factory
+}
+
+priv fn micro_macro(name: str) -> m725.protocol.Macro {
+    let events: Vec<m725.protocol.MacroEvent> = [
+        m725.protocol.MacroEvent.key(100, 0x04, true),
+        m725.protocol.MacroEvent.key(0, 0x04, false),
+    ]
+    m725.protocol.Macro { guid: "guid_${name}", name: name.clone(), events }
+}
+
+priv fn macro_library() -> Vec<m725.protocol.Macro> {
+    let second_events: Vec<m725.protocol.MacroEvent> = [
+        m725.protocol.MacroEvent.key(250, 0x05, true),
+        m725.protocol.MacroEvent.key(30, 0x05, false),
+    ]
+    let second = m725.protocol.Macro { guid: "guid_macro_2", name: "macro_2", events: second_events }
+    let lib: Vec<m725.protocol.Macro> = [micro_macro("macro_1"), second]
+    lib
+}
+
+priv fn macro_library_edited() -> Vec<m725.protocol.Macro> {
+    let events: Vec<m725.protocol.MacroEvent> = [
+        m725.protocol.MacroEvent.key(250, 0x05, true),
+        m725.protocol.MacroEvent.key(30, 0x05, false),
+        m725.protocol.MacroEvent.mouse(5, 1, true),
+    ]
+    let second = m725.protocol.Macro { guid: "guid_macro_2", name: "macro_2", events }
+    let lib: Vec<m725.protocol.Macro> = [micro_macro("macro_1"), second]
+    lib
+}
+
+priv fn macro_library_reversed() -> Vec<m725.protocol.Macro> {
+    let events: Vec<m725.protocol.MacroEvent> = [
+        m725.protocol.MacroEvent.key(250, 0x05, true),
+        m725.protocol.MacroEvent.key(30, 0x05, false),
+    ]
+    let second = m725.protocol.Macro { guid: "guid_macro_2", name: "macro_2", events }
+    let lib: Vec<m725.protocol.Macro> = [second, micro_macro("macro_1")]
+    lib
+}
+
+priv fn macro_library_three() -> Vec<m725.protocol.Macro> {
+    let lib = macro_library()
+    lib.push(micro_macro("macro_3"))
+    lib
+}
+
+test "set_macro_assignment_encodes_every_release_mode_and_only_touches_target" {
+    let draft = Draft.new(baseline_snapshot())
+    assert !draft.has_macro_refs_in_target()
+    ok(draft.set_macro_assignment(3, 0, .Regular))
+    assert key_code_of(draft.keymap(), 3) == 0x700000
+    assert draft.keymap_dirty()
+    assert !draft.settings_dirty()
+    assert draft.has_macro_refs_in_target()
+    let u0 = draft.macro_usage(0)
+    assert u0.len() == 1 && u0[0].0 == 3 && u0[0].1 == .Regular
+    assert draft.macro_usage(1).len() == 0
+
+    let modes: [(m725.protocol.MacroRelease, u32); 4] = [
+        (.ReleaseStop, 0x700001),
+        (.PressDown, 0x700002),
+        (.ReleaseImmediately, 0x700003),
+        (.Repeat(255), 0x7100FF),
+    ]
+    for mode in modes {
+        ok(draft.set_macro_assignment(3, 0, mode.0))
+        assert key_code_of(draft.keymap(), 3) == mode.1
+        let u = draft.macro_usage(0)
+        assert u.len() == 1 && u[0].1 == mode.0
+    }
+    ok(draft.set_macro_assignment(4, 1, .Repeat(7)))
+    assert key_code_of(draft.keymap(), 4) == 0x710107
+    let u1 = draft.macro_usage(1)
+    assert u1.len() == 1 && u1[0].0 == 4 && u1[0].1 == .Repeat(7)
+    assert result_err(draft.set_macro_assignment(m725.protocol.KEYMAP_RECORDS, 0, .Regular)) != ""
+    assert result_err(draft.set_macro_assignment(3, 0, .Repeat(0))) != ""
+    assert key_code_of(draft.keymap(), 3) == 0x7100FF
+    assert result_err(draft.set_key(3, 0x700000)) != ""
+    ok(draft.set_macro_assignment(3, 0, .Regular))
+    ok(draft.set_macro_assignment(4, 1, .Regular))
+    ok(draft.set_key(3, DEFAULT_KEYMAP_CODES[3]))
+    ok(draft.set_key(4, DEFAULT_KEYMAP_CODES[4]))
+    assert !draft.keymap_dirty()
+    assert !draft.has_macro_refs_in_target()
+}
+
+test "apply_macro_deleted_resets_matching_records_and_shifts_higher_indices" {
+    let snapshot = baseline_snapshot()
+    snapshot.keymap.set_code(7, 0x700004) catch { _ => { assert false } }
+    snapshot.keymap.set_code(9, 0xAB1234) catch { _ => { assert false } }
+    let draft = Draft.new(snapshot)
+    ok(draft.set_macro_assignment(3, 10, .Regular))
+    ok(draft.set_macro_assignment(4, 2, .Repeat(5)))
+    ok(draft.set_macro_assignment(5, 1, .ReleaseStop))
+    ok(draft.set_macro_assignment(6, 0, .PressDown))
+    ok(draft.set_macro_assignment(8, 2, .ReleaseImmediately))
+    ok(draft.set_macro_assignment(35, 3, .PressDown))
+    ok(draft.set_macro_assignment(40, 12, .Regular))
+    let reset = draft.apply_macro_deleted(2)
+    assert reset == 2
+    assert key_code_of(draft.keymap(), 4) == DEFAULT_KEYMAP_CODES[4]
+    assert key_code_of(draft.keymap(), 8) == 0
+    assert key_code_of(draft.keymap(), 3) == 0x700900
+    assert key_code_of(draft.keymap(), 35) == 0x700202
+    assert key_code_of(draft.keymap(), 40) == 0x700B00
+    assert key_code_of(draft.keymap(), 5) == 0x700101
+    assert key_code_of(draft.keymap(), 6) == 0x700002
+    assert key_code_of(draft.keymap(), 7) == 0x700004
+    assert key_code_of(draft.keymap(), 9) == 0xAB1234
+    let u9 = draft.macro_usage(9)
+    assert u9.len() == 1 && u9[0].0 == 3 && u9[0].1 == .Regular
+    let u2 = draft.macro_usage(2)
+    assert u2.len() == 1 && u2[0].0 == 35 && u2[0].1 == .PressDown
+    assert draft.macro_usage(12).len() == 0
+
+    let d2 = Draft.new(baseline_snapshot())
+    ok(d2.set_macro_assignment(6, 0, .Regular))
+    ok(d2.set_macro_assignment(8, 0, .Regular))
+    ok(d2.set_macro_assignment(3, 1, .Regular))
+    assert d2.apply_macro_deleted(0) == 2
+    assert key_code_of(d2.keymap(), 6) == DEFAULT_KEYMAP_CODES[6]
+    assert key_code_of(d2.keymap(), 8) == 0
+    assert key_code_of(d2.keymap(), 3) == 0x700000
+}
+
+priv fn payload_of(lib: [m725.protocol.Macro]) -> Vec<u8> {
+    match (try m725.protocol.build_macro_payload(lib)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; let empty: Vec<u8> = []; empty }
+    }
+}
+
+priv fn upload_ok(r: Result<Option<Vec<u8>>, str>) -> Option<Vec<u8>> {
+    match r {
+        .Ok(v) => v.clone()
+        .Err(_) => { assert false; .None }
+    }
+}
+
+priv fn upload_err(r: Result<Option<Vec<u8>>, str>) -> str {
+    match r {
+        .Err(e) => e.clone()
+        .Ok(_) => { assert false; "" }
+    }
+}
+
+test "macro_payload_changed_compares_wire_payloads_not_names" {
+    let lib = macro_library()
+    let renamed_events: Vec<m725.protocol.MacroEvent> = [
+        m725.protocol.MacroEvent.key(250, 0x05, true),
+        m725.protocol.MacroEvent.key(30, 0x05, false),
+    ]
+    let renamed_second = m725.protocol.Macro { guid: "other_guid", name: "macro_2", events: renamed_events }
+    let renamed: Vec<m725.protocol.Macro> = [
+        m725.protocol.Macro { guid: "guid_x", name: "completely_different", events: micro_macro("macro_1").events },
+        renamed_second,
+    ]
+    assert !macro_payload_changed(renamed, lib)
+
+    let edited = macro_library_edited()
+    assert macro_payload_changed(edited, lib)
+    let reordered = macro_library_reversed()
+    assert macro_payload_changed(reordered, lib)
+    let fewer: Vec<m725.protocol.Macro> = [micro_macro("macro_1")]
+    assert macro_payload_changed(fewer, lib)
+    let none: Vec<m725.protocol.Macro> = []
+    assert macro_payload_changed(none, lib)
+    let none2: Vec<m725.protocol.Macro> = []
+    assert !macro_payload_changed(none, none2)
+    assert !macro_payload_changed(lib, macro_library())
+    assert !macro_payload_changed(lib, lib)
+}
+
+test "macro_upload_pending_requires_both_a_payload_change_and_a_valid_reference" {
+    let lib_a = macro_library()
+    let renamed_events: Vec<m725.protocol.MacroEvent> = [
+        m725.protocol.MacroEvent.key(250, 0x05, true),
+        m725.protocol.MacroEvent.key(30, 0x05, false),
+    ]
+    let renamed_second = m725.protocol.Macro { guid: "guid_macro_2", name: "macro_2", events: renamed_events }
+    let renamed: Vec<m725.protocol.Macro> = [micro_macro("renamed"), renamed_second]
+    let edited = macro_library_edited()
+    let reordered = macro_library_reversed()
+    let draft = Draft.new(baseline_snapshot())
+    assert !draft.macro_upload_pending(edited, lib_a)
+    ok(draft.set_macro_assignment(3, 0, .Regular))
+    assert !draft.macro_upload_pending(renamed, lib_a)
+    assert draft.macro_upload_pending(edited, lib_a)
+    assert draft.macro_upload_pending(reordered, lib_a)
+    assert !draft.macro_upload_pending(lib_a, lib_a)
+    ok(draft.set_key(3, DEFAULT_KEYMAP_CODES[3]))
+    assert !draft.has_macro_refs_in_target()
+    assert !draft.macro_upload_pending(edited, lib_a)
+}
+
+priv fn expect_no_payload(r: Result<Option<Vec<u8>>, str>) {
+    match upload_ok(r) {
+        .None => {}
+        .Some(_) => assert false
+    }
+}
+
+priv fn expect_payload(r: Result<Option<Vec<u8>>, str>, lib: [m725.protocol.Macro]) {
+    let expected = payload_of(lib)
+    match upload_ok(r) {
+        .Some(v) => assert v == expected
+        .None => assert false
+    }
+}
+
+priv fn big_library() -> Vec<m725.protocol.Macro> {
+    let big = macro_library()
+    for i in 0..40 {
+        let ev: Vec<m725.protocol.MacroEvent> = [
+            m725.protocol.MacroEvent.key(100, 0x04, true),
+            m725.protocol.MacroEvent.key(100, 0x04, true),
+        ]
+        big.push(m725.protocol.Macro { guid: "g${i}", name: "big${i}", events: ev })
+    }
+    big
+}
+
+test "plan_macro_upload_follows_the_apply_rules" {
+    let lib_a = macro_library()
+    let lib_b = macro_library_three()
+    let clean = Draft.new(baseline_snapshot())
+    expect_no_payload(clean.plan_macro_upload(lib_a, lib_a))
+    expect_no_payload(clean.plan_macro_upload(lib_b, lib_a))
+    ok(clean.set_macro_assignment(3, 1, .ReleaseStop))
+    expect_payload(clean.plan_macro_upload(lib_a, lib_a), lib_a)
+    expect_payload(clean.plan_macro_upload(lib_b, lib_a), lib_b)
+    ok(clean.set_key(3, DEFAULT_KEYMAP_CODES[3]))
+    expect_no_payload(clean.plan_macro_upload(lib_b, lib_a))
+    ok(clean.set_macro_assignment(3, 2, .Regular))
+    let err = upload_err(clean.plan_macro_upload(lib_a, lib_a))
+    assert err.contains("Button 3 (Forward side button)")
+    assert err.contains("macro #2")
+    assert err.contains("not in the local macro library")
+    expect_payload(clean.plan_macro_upload(lib_b, lib_a), lib_b)
+
+    let only = Draft.new(baseline_snapshot())
+    ok(only.set_macro_assignment(3, 0, .Regular))
+    let empty: Vec<m725.protocol.Macro> = []
+    let err = upload_err(only.plan_macro_upload(empty, lib_a))
+    assert err.contains("Button 3 (Forward side button)")
+    assert err.contains("macro #0")
+    assert err.contains("not in the local macro library")
+
+    let assigned = baseline_snapshot()
+    assigned.keymap.set_code(3, 0x700000) catch { _ => { assert false } }
+    let pending_only = Draft.new(assigned)
+    let err = upload_err(pending_only.plan_macro_upload(empty, lib_a))
+    assert err.contains("Cannot upload the macro list")
+    let big = big_library()
+    let err = upload_err(only.plan_macro_upload(big, lib_a))
+    assert err.contains("512")
+    let err = upload_err(pending_only.plan_macro_upload(big, lib_a))
+    assert err.contains("Cannot upload the macro list")
+    assert err.contains("512")
+    assert only.macro_upload_pending(big, lib_a)
+    assert only.macro_upload_pending(empty, lib_a)
+
+    let snap = baseline_snapshot()
+    snap.keymap.set_code(3, 0x700000) catch { _ => { assert false } }
+    let base_draft = Draft.new(snap)
+    expect_no_payload(base_draft.plan_macro_upload(lib_a, lib_a))
+    ok(base_draft.set_macro_assignment(5, 1, .Regular))
+    expect_payload(base_draft.plan_macro_upload(lib_b, lib_a), lib_b)
+    assert base_draft.macro_upload_pending(lib_b, lib_a)
+    let pending_snapshot = baseline_snapshot()
+    pending_snapshot.keymap.set_code(3, 0x700000) catch { _ => { assert false } }
+    let pending = Draft.new(pending_snapshot)
+    assert !pending.keymap_written()
+    expect_payload(pending.plan_macro_upload(lib_b, lib_a), lib_b)
+    expect_no_payload(pending.plan_macro_upload(lib_a, lib_a))
+
+    let bad_snapshot = baseline_snapshot()
+    bad_snapshot.keymap.set_code(3, 0x700004) catch { _ => { assert false } }
+    let bad = Draft.new(bad_snapshot)
+    ok(bad.set_key(5, 0x130100))
+    let err = upload_err(bad.plan_macro_upload(lib_a, lib_a))
+    assert err.contains("Button 3 (Forward side button)")
+    assert err.contains("0x700004")
+    assert err.contains("unsupported macro code")
+
+    let missing_snapshot = baseline_snapshot()
+    missing_snapshot.keymap.set_code(3, 0x700500) catch { _ => { assert false } }
+    let missing = Draft.new(missing_snapshot)
+    expect_payload(missing.plan_macro_upload(lib_b, lib_a), lib_b)
+    ok(missing.set_key(5, 0x130100))
+    let err = upload_err(missing.plan_macro_upload(lib_b, lib_a))
+    assert err.contains("Button 3 (Forward side button)")
+    assert err.contains("macro #5")
+}
+
+priv fn micro_named(guid: str, name: str) -> m725.protocol.Macro {
+    let events: Vec<m725.protocol.MacroEvent> = [
+        m725.protocol.MacroEvent.key(100, 0x04, true),
+        m725.protocol.MacroEvent.key(0, 0x04, false),
+    ]
+    m725.protocol.Macro { guid: guid.clone(), name: name.clone(), events }
+}
+
+priv fn macro_library_renamed() -> Vec<m725.protocol.Macro> {
+    let second_events: Vec<m725.protocol.MacroEvent> = [
+        m725.protocol.MacroEvent.key(250, 0x05, true),
+        m725.protocol.MacroEvent.key(30, 0x05, false),
+    ]
+    let second = m725.protocol.Macro { guid: "guid_macro_2", name: "macro_2", events: second_events }
+    let lib: Vec<m725.protocol.Macro> = [micro_named("guid_macro_1", "renamed"), second]
+    lib
+}
+
+test "review_and_labels_resolve_macro_references_against_the_library" {
+    let lib = macro_library()
+    assert key_action_display(0x700000) == "Unknown"
+    assert key_action_change_label(0x700000) == "0x700000 (unknown)"
+    assert key_action_display_with_library(0, lib) == "Unassigned"
+    assert key_action_display_with_library(0x700000, lib) == "Macro macro_1 · Regular"
+    assert key_action_display_with_library(0x700101, lib) == "Macro macro_2 · Release Stop"
+    assert key_action_display_with_library(0x700002, lib) == "Macro macro_1 · Press Down"
+    assert key_action_display_with_library(0x700003, lib) == "Macro macro_1 · Release Immediately"
+    assert key_action_display_with_library(0x710005, lib) == "Macro macro_1 · 5 times"
+    assert key_action_display_with_library(0x700900, lib) == "Macro #9 Regular (not in library)"
+    assert key_action_display_with_library(0x700004, lib) == "Unknown"
+    assert key_action_display_with_library(0x101000, lib) == "Forward"
+    assert key_action_change_label_with_library(0, lib) == "Empty"
+    assert key_action_change_label_with_library(0x700001, lib) == "Macro macro_1 · Release Stop"
+    assert key_action_change_label_with_library(0x700900, lib) == "Macro #9 Regular (not in library)"
+    assert key_action_change_label_with_library(0x700004, lib) == "0x700004 (unknown)"
+    assert key_action_change_label_with_library(0x101000, lib) == "Forward"
+
+    let draft = Draft.new(baseline_snapshot())
+    ok(draft.set_macro_assignment(3, 0, .Regular))
+    ok(draft.set_macro_assignment(5, 1, .Repeat(3)))
+    let review = draft.review_with_library(lib)
+    assert review.changes.len() == 2
+    assert review.changes[0].text.contains("Forward → Macro macro_1 · Regular")
+    assert review.changes[1].text.contains("→ Macro macro_2 · 3 times")
+    for c in review.changes {
+        assert !c.text.contains("experimental")
+        assert !c.text.contains("live-tested")
+    }
+    let plain = draft.review()
+    assert plain.changes[0].text.contains("Macro #0 Regular (not in library)")
+    let renamed_lib = macro_library_renamed()
+    let after_rename = draft.review_with_library(renamed_lib)
+    assert after_rename.changes[0].text.contains("Macro renamed · Regular")
+}

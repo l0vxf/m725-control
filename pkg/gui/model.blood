@@ -1,0 +1,766 @@
+namespace m725.gui
+
+// Pure draft model for the GUI: no device access and no drawing. The UI edits
+// a Draft against the last blocks read from the mouse; Draft.review summarizes
+// pending changes and the worker sends the target blocks when Apply is clicked.
+
+pub const LEFT_CLICK_CODE: u32 = 0x100100
+pub const GUI_DPI_MAX: u32 = 10000
+pub const DEFAULT_PRESET_DPIS: [u32; 5] = [400, 800, 1600, 2400, 4000]
+pub const DEFAULT_PRESET_RGBS: [[u8; 3]; 5] = [
+    [255, 0, 0],
+    [0, 0, 255],
+    [0, 255, 0],
+    [0, 255, 255],
+    [255, 0, 255],
+]
+pub const DEFAULT_ACTIVE_PRESET: u8 = 2
+pub const DEFAULT_POLLING: m725.protocol.PollingRate = .Hz500
+pub const DEFAULT_DEBOUNCE: m725.protocol.Debounce = .Ms8
+pub const DEFAULT_KEYMAP_CODES: [u32; 8] = [
+    0x100100, 0x100400, 0x100200, 0x101000,
+    0x100800, 0x130300, 0xA03000, 0xA03100,
+]
+
+pub fn default_sleep_minutes() -> [(m725.protocol.SleepField, u8); 4] {
+    [
+        (.BtLevel1, 3),
+        (.BtLevel2, 10),
+        (.G24Level1, 3),
+        (.G24Level2, 10),
+    ]
+}
+
+pub fn factory_default_backup(backup: m725.cli.Backup) -> m725.cli.Backup {
+    let out = backup
+    out.settings.set_active_preset(DEFAULT_ACTIVE_PRESET) catch { _ => {} }
+    for index in 0..m725.protocol.PRESET_COUNT {
+        out.settings.set_preset_enabled(index, true) catch { _ => {} }
+        out.settings.set_preset_dpi(index, DEFAULT_PRESET_DPIS[index]) catch { _ => {} }
+        out.settings.set_preset_rgb(index, DEFAULT_PRESET_RGBS[index]) catch { _ => {} }
+    }
+    out.settings.set_polling(DEFAULT_POLLING)
+    out.settings.set_debounce(DEFAULT_DEBOUNCE)
+    for pair in default_sleep_minutes() {
+        let field = pair.0
+        let minutes = pair.1
+        out.settings.set_sleep_minutes(field, minutes) catch { _ => {} }
+    }
+    for record in 0..m725.protocol.KEYMAP_RECORDS {
+        let code = if record < 8 { DEFAULT_KEYMAP_CODES[record] } else { 0u32 }
+        out.keymap.set_code(record, code) catch { _ => {} }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum ChangeArea { Settings, Buttons }
+
+@derive(Eq)
+pub struct ChangeLine {
+    pub area: ChangeArea
+    pub text: str
+}
+
+@derive(Eq)
+pub struct ReviewSummary {
+    pub settings_changed: bool
+    pub keymap_written: bool
+    pub changes: Vec<ChangeLine>
+    pub settings_diffs: Vec<m725.cli.ByteDiff>
+    pub keymap_diffs: Vec<m725.cli.ByteDiff>
+    pub warnings: Vec<str>
+    pub restore_from: Option<str>
+}
+
+pub struct Draft {
+    base_settings: m725.protocol.SettingsBlock
+    target_settings: m725.protocol.SettingsBlock
+    base_keymap: m725.protocol.KeyMapBlock
+    target_keymap: m725.protocol.KeyMapBlock
+    force_keymap_write: bool
+    restore_from: Option<str>
+}
+
+pub fn Draft.new(snapshot: m725.device.Snapshot) -> Draft {
+    Draft {
+        base_settings: snapshot.settings
+        target_settings: snapshot.settings
+        base_keymap: snapshot.keymap
+        target_keymap: snapshot.keymap
+        force_keymap_write: false
+        restore_from: .None
+    }
+}
+
+pub fn Draft.from_backup(
+    snapshot: m725.device.Snapshot,
+    backup: m725.cli.Backup,
+    label: str,
+) -> Draft {
+    Draft {
+        base_settings: snapshot.settings
+        target_settings: backup.settings
+        base_keymap: snapshot.keymap
+        target_keymap: backup.keymap
+        force_keymap_write: true
+        restore_from: .Some(label.clone())
+    }
+}
+
+pub fn Draft.discard(mut d: Draft) {
+    d.target_settings = d.base_settings
+    d.target_keymap = d.base_keymap
+    d.force_keymap_write = false
+    d.restore_from = .None
+}
+
+pub fn Draft.settings(d: Draft) -> m725.protocol.SettingsBlock { d.target_settings }
+pub fn Draft.keymap(d: Draft) -> m725.protocol.KeyMapBlock { d.target_keymap }
+pub fn Draft.previous_keymap(d: Draft) -> m725.protocol.KeyMapBlock { d.base_keymap }
+
+pub fn Draft.settings_target(d: Draft) -> Option<m725.protocol.SettingsBlock> {
+    if d.settings_dirty() { .Some(d.target_settings) } else { .None }
+}
+
+pub fn Draft.keymap_target(d: Draft) -> Option<m725.protocol.KeyMapBlock> {
+    if d.keymap_written() { .Some(d.target_keymap) } else { .None }
+}
+
+pub fn Draft.polling(d: Draft) -> Option<m725.protocol.PollingRate> {
+    d.target_settings.polling()
+}
+pub fn Draft.base_polling(d: Draft) -> Option<m725.protocol.PollingRate> {
+    d.base_settings.polling()
+}
+pub fn Draft.debounce(d: Draft) -> Option<m725.protocol.Debounce> {
+    d.target_settings.debounce()
+}
+pub fn Draft.base_debounce(d: Draft) -> Option<m725.protocol.Debounce> {
+    d.base_settings.debounce()
+}
+pub fn Draft.sleep_minutes(d: Draft, field: m725.protocol.SleepField) -> u8 {
+    d.target_settings.sleep_minutes(field)
+}
+pub fn Draft.base_sleep_minutes(d: Draft, field: m725.protocol.SleepField) -> u8 {
+    d.base_settings.sleep_minutes(field)
+}
+pub fn Draft.active_preset_index(d: Draft) -> u8 {
+    d.target_settings.active_preset_index()
+}
+pub fn Draft.base_active_preset_index(d: Draft) -> u8 {
+    d.base_settings.active_preset_index()
+}
+
+pub fn Draft.preset(d: Draft, index: u64) -> Result<m725.protocol.Preset, m725.protocol.SettingsError> {
+    try d.target_settings.preset(index)
+}
+pub fn Draft.base_preset(d: Draft, index: u64) -> Result<m725.protocol.Preset, m725.protocol.SettingsError> {
+    try d.base_settings.preset(index)
+}
+
+pub fn Draft.settings_dirty(d: Draft) -> bool {
+    d.target_settings.bytes != d.base_settings.bytes
+}
+pub fn Draft.keymap_dirty(d: Draft) -> bool {
+    d.target_keymap.bytes != d.base_keymap.bytes
+}
+pub fn Draft.keymap_written(d: Draft) -> bool {
+    d.keymap_dirty() || d.force_keymap_write
+}
+pub fn Draft.has_pending(d: Draft) -> bool {
+    d.settings_dirty() || d.keymap_written()
+}
+
+pub fn Draft.set_polling(mut d: Draft, rate: m725.protocol.PollingRate) {
+    d.target_settings.set_polling(rate)
+}
+pub fn Draft.set_debounce(mut d: Draft, debounce: m725.protocol.Debounce) {
+    d.target_settings.set_debounce(debounce)
+}
+
+priv fn sleep_options_list(field: m725.protocol.SleepField) -> str {
+    let out = ""
+    let opts = m725.protocol.sleep_options(field)
+    for i in 0..opts.len() {
+        if i > 0 { out.push(", ") }
+        out.push("${opts[i].minutes}")
+    }
+    out
+}
+
+pub fn Draft.set_sleep_minutes(
+    mut d: Draft,
+    field: m725.protocol.SleepField,
+    minutes: u8,
+) -> Result<(), str> {
+    let opts = m725.protocol.sleep_options(field)
+    let found: Option<m725.protocol.SleepOption> = .None
+    for o in opts {
+        if o.minutes == minutes { found = .Some(o) }
+    }
+    let option = match found {
+        .Some(o) => o
+        .None => {
+            let options = sleep_options_list(field)
+            return .Err("Sleep ${field.label()}: ${minutes} min is not an option for ${field.label()}; options are ${options}")
+        }
+    }
+    if option.confirmed {
+        d.target_settings.set_sleep_minutes(field, minutes) catch {
+            e => return .Err("could not set Sleep ${field.label()} to ${minutes} min: ${e}")
+        }
+    } else {
+        d.target_settings.set_sleep_minutes_unverified(field, minutes) catch {
+            e => return .Err("could not set Sleep ${field.label()} to ${minutes} min: ${e}")
+        }
+    }
+    .Ok(())
+}
+
+pub fn Draft.set_active_preset(mut d: Draft, index: u64) -> Result<(), str> {
+    if index >= m725.protocol.PRESET_COUNT {
+        return .Err("preset index must be 0..=4 (got ${index})")
+    }
+    d.target_settings.set_active_preset(index.to_u8()) catch {
+        e => return .Err("could not set active preset: ${e}")
+    }
+    .Ok(())
+}
+
+pub fn Draft.set_preset_enabled(mut d: Draft, index: u64, enabled: bool) -> Result<(), str> {
+    if index >= m725.protocol.PRESET_COUNT {
+        return .Err("preset index must be 0..=4 (Dpi1..Dpi5), got ${index}")
+    }
+    d.target_settings.set_preset_enabled(index, enabled) catch {
+        e => return .Err("could not change Dpi${index + 1} enabled state: ${e}")
+    }
+    .Ok(())
+}
+
+priv fn dpi_error_text(e: m725.protocol.SettingsError) -> str {
+    match e {
+        .Dpi(.NotMultipleOf50(v)) => "${v} is not a multiple of 50"
+        .Dpi(.OutOfRange(v)) => "${v} is outside ${m725.protocol.DPI_FORMULA_MIN}..=${GUI_DPI_MAX}"
+        .Dpi(.Unverified(v)) => "${v} is outside the confirmed range 400..=4050"
+        other => "${other}"
+    }
+}
+
+pub fn Draft.set_preset_dpi(mut d: Draft, index: u64, dpi: u32) -> Result<(), str> {
+    if index >= m725.protocol.PRESET_COUNT {
+        return .Err("preset index must be 0..=4 (Dpi1..Dpi5), got ${index}")
+    }
+    if dpi % m725.protocol.DPI_STEP != 0 {
+        return .Err("DPI ${dpi} is not a multiple of 50")
+    }
+    if dpi < m725.protocol.DPI_FORMULA_MIN || dpi > GUI_DPI_MAX {
+        return .Err("DPI ${dpi} is outside the range ${m725.protocol.DPI_FORMULA_MIN}..=${GUI_DPI_MAX}")
+    }
+    let confirmed = dpi >= m725.protocol.DPI_CONFIRMED_MIN && dpi <= m725.protocol.DPI_CONFIRMED_MAX
+    if confirmed {
+        d.target_settings.set_preset_dpi(index, dpi) catch {
+            e => return .Err("could not set Dpi${index + 1} DPI to ${dpi} (range ${m725.protocol.DPI_FORMULA_MIN}..=${GUI_DPI_MAX}, multiples of 50): ${dpi_error_text(e)}")
+        }
+    } else {
+        d.target_settings.set_preset_dpi_unverified(index, dpi) catch {
+            e => return .Err("could not set Dpi${index + 1} DPI to ${dpi} (range ${m725.protocol.DPI_FORMULA_MIN}..=${GUI_DPI_MAX}, multiples of 50): ${dpi_error_text(e)}")
+        }
+    }
+    .Ok(())
+}
+
+pub fn Draft.set_preset_rgb(mut d: Draft, index: u64, rgb: [u8; 3]) -> Result<(), str> {
+    if index >= m725.protocol.PRESET_COUNT {
+        return .Err("preset index must be 0..=4 (Dpi1..Dpi5), got ${index}")
+    }
+    d.target_settings.set_preset_rgb(index, rgb) catch {
+        e => return .Err("could not set Dpi${index + 1} LED colour: ${e}")
+    }
+    .Ok(())
+}
+
+priv fn key_action_error_text(e: m725.protocol.KeyActionError) -> str {
+    match e {
+        .FireZeroInterval => "Fire interval must be non-zero (1..=255 ms)"
+        .FireZeroCount => "Fire key count must be non-zero (1..=255 keys)"
+        .KeyboardModifierBits(bits) => "invalid keyboard modifier bits 0x${m725.protocol.hex2(bits)}; only Ctrl, Shift, Alt and Win bits (0x00..=0x0F) are supported"
+        .KeyboardUsage(usage) => "unsupported keyboard usage 0x${m725.protocol.hex2(usage)}; only keys in the standard keyboard table can be written"
+    }
+}
+
+pub fn Draft.set_action(
+    mut d: Draft,
+    record: u64,
+    action: m725.protocol.KeyAction,
+) -> Result<(), str> {
+    if record >= m725.protocol.KEYMAP_RECORDS {
+        return .Err("record must be 0..=${m725.protocol.KEYMAP_RECORDS - 1} (got ${record})")
+    }
+    let code = m725.protocol.encode_key_action(action) catch {
+        e => return .Err(key_action_error_text(e))
+    }
+    d.target_keymap.set_code(record, code) catch {
+        e => return .Err("could not change record ${record}: ${e}")
+    }
+    .Ok(())
+}
+
+pub fn Draft.set_fire(mut d: Draft, record: u64, interval_ms: u8, count: u8) -> Result<(), str> {
+    d.set_action(record, m725.protocol.KeyAction.Fire { interval_ms, count })
+}
+
+pub fn Draft.set_keyboard(
+    mut d: Draft,
+    record: u64,
+    modifiers: m725.protocol.KeyboardModifiers,
+    key: m725.protocol.KeyboardKey,
+) -> Result<(), str> {
+    d.set_action(record, m725.protocol.KeyAction.Keyboard { modifiers, key: key.clone() })
+}
+
+pub fn Draft.set_key(mut d: Draft, record: u64, code: u32) -> Result<(), str> {
+    let decoded = m725.protocol.decode_key_action(code)
+    match decoded {
+        .Some(action) => d.set_action(record, action)
+        .None => .Err("unknown key code 0x${std.text.fmt_hex_u64_upper(code.to_u64(), 6)}: only known actions can be written")
+    }
+}
+
+pub fn Draft.set_macro_assignment(
+    mut d: Draft,
+    record: u64,
+    index: u8,
+    release: m725.protocol.MacroRelease,
+) -> Result<(), str> {
+    if record >= m725.protocol.KEYMAP_RECORDS {
+        return .Err("record must be 0..=${m725.protocol.KEYMAP_RECORDS - 1} (got ${record})")
+    }
+    let code = m725.protocol.encode_macro_ref(m725.protocol.MacroRef { index, release }) catch {
+        e => return .Err("could not encode macro assignment: ${e}")
+    }
+    d.target_keymap.set_code(record, code) catch {
+        e => return .Err("could not change record ${record}: ${e}")
+    }
+    .Ok(())
+}
+
+pub fn Draft.macro_usage(d: Draft, index: u8) -> Vec<(u64, m725.protocol.MacroRelease)> {
+    let out: Vec<(u64, m725.protocol.MacroRelease)> = []
+    for record in 0..m725.protocol.KEYMAP_RECORDS {
+        let code = d.target_keymap.code(record) catch { _ => 0u32 }
+        let decoded = m725.protocol.decode_macro_ref(code)
+        match decoded {
+            .Some(reference) => {
+                if reference.index == index {
+                    out.push((record, reference.release))
+                }
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+pub fn Draft.has_macro_refs_in_target(d: Draft) -> bool {
+    for record in 0..m725.protocol.KEYMAP_RECORDS {
+        let code = d.target_keymap.code(record) catch { _ => 0u32 }
+        if m725.protocol.decode_macro_ref(code) is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Draft.apply_macro_deleted(mut d: Draft, deleted_index: u64) -> u64 {
+    let reset: u64 = 0
+    for record in 0..m725.protocol.KEYMAP_RECORDS {
+        let code = d.target_keymap.code(record) catch { _ => 0u32 }
+        let decoded = m725.protocol.decode_macro_ref(code)
+        match decoded {
+            .Some(reference) => {
+                let index = reference.index.to_u64()
+                if index == deleted_index {
+                    let default = if record < 8 { DEFAULT_KEYMAP_CODES[record] } else { 0u32 }
+                    d.target_keymap.set_code(record, default) catch { _ => {} }
+                    reset = reset + 1
+                } else if index > deleted_index {
+                    let shifted = m725.protocol.MacroRef {
+                        index: reference.index - 1u8,
+                        release: reference.release,
+                    }
+                    let encoded = m725.protocol.encode_macro_ref(shifted) catch { _ => 0u32 }
+                    if encoded != 0 {
+                        d.target_keymap.set_code(record, encoded) catch { _ => {} }
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    reset
+}
+
+pub fn macro_payload_changed(library: [m725.protocol.Macro], applied_library: [m725.protocol.Macro]) -> bool {
+    let current = try m725.protocol.build_macro_payload(library)
+    let applied = try m725.protocol.build_macro_payload(applied_library)
+    match current {
+        .Ok(c) => match applied {
+            .Ok(a) => c != a
+            .Err(_) => true
+        }
+        .Err(_) => match applied {
+            .Err(_) => false
+            .Ok(_) => true
+        }
+    }
+}
+
+pub fn Draft.macro_upload_pending(
+    d: Draft,
+    library: [m725.protocol.Macro],
+    applied_library: [m725.protocol.Macro],
+) -> bool {
+    d.has_macro_refs_in_target() && macro_payload_changed(library, applied_library)
+}
+
+pub fn Draft.plan_macro_upload(
+    d: Draft,
+    library: [m725.protocol.Macro],
+    applied_library: [m725.protocol.Macro],
+) -> Result<Option<Vec<u8>>, str> {
+    let writing_keymap = d.keymap_written()
+    let has_valid_ref = false
+    if writing_keymap {
+        for record in 0..m725.protocol.KEYMAP_RECORDS {
+            let code = d.target_keymap.code(record) catch { _ => 0u32 }
+            let reference = m725.protocol.decode_macro_ref(code)
+            let unsupported = m725.protocol.is_unsupported_macro_code(code)
+            if reference is .None && !unsupported {
+                continue
+            }
+            let physical = record_physical_label(record)
+            match reference {
+                .Some(r) => {
+                    if r.index.to_u64() >= library.len() {
+                        let release = m725.protocol.macro_release_short_label(r.release)
+                        return .Err("Button ${record} (${physical}) is assigned macro #${r.index} (${release}), which is not in the local macro library. Create or import that macro, or reassign the button, before applying.")
+                    }
+                    has_valid_ref = true
+                }
+                .None => {
+                    let hex = std.text.fmt_hex_u64_upper(code.to_u64(), 6)
+                    return .Err("Button ${record} (${physical}) holds unsupported macro code 0x${hex}, which cannot be written. Reassign the button before applying.")
+                }
+            }
+        }
+    }
+    let want_upload = if writing_keymap {
+        has_valid_ref
+    } else {
+        d.macro_upload_pending(library, applied_library)
+    }
+    if !want_upload {
+        return .Ok(.None)
+    }
+    let payload = m725.protocol.build_macro_payload(library) catch {
+        e => return .Err("Cannot upload the macro list: ${e.message()}. Shorten the macro list before applying.")
+    }
+    .Ok(.Some(payload))
+}
+
+pub fn Draft.restore_preset_defaults(mut d: Draft) -> Result<(), str> {
+    match d.set_active_preset(DEFAULT_ACTIVE_PRESET.to_u64()) {
+        .Err(e) => return .Err(e)
+        .Ok(_) => {}
+    }
+    for index in 0..m725.protocol.PRESET_COUNT {
+        match d.set_preset_enabled(index, true) {
+            .Err(e) => return .Err(e)
+            .Ok(_) => {}
+        }
+        match d.set_preset_dpi(index, DEFAULT_PRESET_DPIS[index]) {
+            .Err(e) => return .Err(e)
+            .Ok(_) => {}
+        }
+        match d.set_preset_rgb(index, DEFAULT_PRESET_RGBS[index]) {
+            .Err(e) => return .Err(e)
+            .Ok(_) => {}
+        }
+    }
+    .Ok(())
+}
+
+pub fn Draft.restore_performance_defaults(mut d: Draft) -> Result<(), str> {
+    d.set_polling(DEFAULT_POLLING)
+    d.set_debounce(DEFAULT_DEBOUNCE)
+    for pair in default_sleep_minutes() {
+        match d.set_sleep_minutes(pair.0, pair.1) {
+            .Err(e) => return .Err(e)
+            .Ok(_) => {}
+        }
+    }
+    .Ok(())
+}
+
+pub fn Draft.restore_button_defaults(mut d: Draft) -> Result<(), str> {
+    for record in 0..m725.protocol.KEYMAP_RECORDS {
+        let code = if record < 8 { DEFAULT_KEYMAP_CODES[record] } else { 0u32 }
+        d.target_keymap.set_code(record, code) catch {
+            e => return .Err("could not restore record ${record}: ${e}")
+        }
+    }
+    .Ok(())
+}
+
+pub fn Draft.restore_all_defaults(mut d: Draft) -> Result<(), str> {
+    match d.restore_preset_defaults() {
+        .Err(e) => return .Err(e)
+        .Ok(_) => {}
+    }
+    match d.restore_performance_defaults() {
+        .Err(e) => return .Err(e)
+        .Ok(_) => {}
+    }
+    d.restore_button_defaults()
+}
+
+pub fn Draft.review(d: Draft) -> ReviewSummary {
+    let empty: Vec<m725.protocol.Macro> = []
+    d.review_with_library(empty)
+}
+
+pub fn Draft.review_with_library(
+    d: Draft,
+    library: [m725.protocol.Macro],
+) -> ReviewSummary {
+    let changes: Vec<ChangeLine> = []
+
+    if d.base_settings.polling_raw() != d.target_settings.polling_raw() {
+        changes.push(ChangeLine {
+            area: .Settings
+            text: "Polling rate: ${polling_label(d.base_settings.polling(), d.base_settings.polling_raw())} → ${polling_label(d.target_settings.polling(), d.target_settings.polling_raw())}"
+        })
+    }
+    if d.base_settings.debounce_raw() != d.target_settings.debounce_raw() {
+        changes.push(ChangeLine {
+            area: .Settings
+            text: "Debounce: ${debounce_label(d.base_settings.debounce(), d.base_settings.debounce_raw())} → ${debounce_label(d.target_settings.debounce(), d.target_settings.debounce_raw())}"
+        })
+    }
+    for field in m725.protocol.SLEEP_FIELDS {
+        let base = d.base_settings.sleep_minutes(field)
+        let target = d.target_settings.sleep_minutes(field)
+        if base == target { continue }
+        changes.push(ChangeLine {
+            area: .Settings
+            text: "Sleep ${field.label()}: ${sleep_minutes_label(field, base)} → ${sleep_minutes_label(field, target)}"
+        })
+    }
+    if d.base_settings.active_preset_index() != d.target_settings.active_preset_index() {
+        changes.push(ChangeLine {
+            area: .Settings
+            text: "Active stage: ${active_label(d.base_settings.active_preset_index())} → ${active_label(d.target_settings.active_preset_index())}"
+        })
+    }
+    for index in 0..m725.protocol.PRESET_COUNT {
+        let base_res = try d.base_settings.preset(index)
+        let target_res = try d.target_settings.preset(index)
+        match base_res {
+            .Ok(base) => match target_res {
+                .Ok(target) => {
+                    let name = "Dpi${index + 1}"
+                    if base.enabled_raw != target.enabled_raw {
+                        changes.push(ChangeLine {
+                            area: .Settings
+                            text: "${name}: ${enabled_label(base.enabled_raw)} → ${enabled_label(target.enabled_raw)}"
+                        })
+                    }
+                    if base.dpi_encoded != target.dpi_encoded {
+                        changes.push(ChangeLine {
+                            area: .Settings
+                            text: "${name} DPI: ${dpi_label(base.dpi, base.dpi_encoded)} → ${dpi_label(target.dpi, target.dpi_encoded)}"
+                        })
+                    }
+                    if base.rgb != target.rgb {
+                        changes.push(ChangeLine {
+                            area: .Settings
+                            text: "${name} LED: ${rgb_hex(base.rgb)} → ${rgb_hex(target.rgb)}"
+                        })
+                    }
+                }
+                .Err(_) => {}
+            }
+            .Err(_) => {}
+        }
+    }
+    for record in 0..m725.protocol.KEYMAP_RECORDS {
+        let base = d.base_keymap.code(record) catch { _ => 0u32 }
+        let target = d.target_keymap.code(record) catch { _ => 0u32 }
+        if base == target { continue }
+        changes.push(ChangeLine {
+            area: .Buttons
+            text: "Button ${record} (${record_physical_label(record)}): ${key_action_change_label_with_library(base, library)} → ${key_action_change_label_with_library(target, library)}"
+        })
+    }
+    if d.force_keymap_write && !d.keymap_dirty() {
+        changes.push(ChangeLine {
+            area: .Buttons
+            text: "Button map: rewrite the backup block (read-back may be stale)"
+        })
+    }
+    let warnings: Vec<str> = []
+    if d.keymap_written() {
+        warnings.push("Button-map read-back is unreliable on this mouse: after a write the mapping takes effect and persists, but the mouse keeps returning the previous block. Read-back cannot confirm the new mapping — verify by pressing the button.")
+    }
+    let base0 = d.base_keymap.code(0) catch { _ => 0u32 }
+    let target0 = d.target_keymap.code(0) catch { _ => 0u32 }
+    if base0 != target0 && target0 != LEFT_CLICK_CODE {
+        warnings.push("Record 0 is normally Left click. Changing it may leave no button mapped to left click; make sure another button is assigned Left click before applying.")
+    }
+    ReviewSummary {
+        settings_changed: d.settings_dirty()
+        keymap_written: d.keymap_written()
+        changes
+        settings_diffs: m725.cli.diff_bytes(d.base_settings.bytes, d.target_settings.bytes)
+        keymap_diffs: m725.cli.diff_bytes(d.base_keymap.bytes, d.target_keymap.bytes)
+        warnings
+        restore_from: d.restore_from.clone()
+    }
+}
+
+pub fn format_thousands(value: u32) -> str {
+    let digits = "${value}"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(",")
+        }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+pub fn key_code_display(code: u32) -> str {
+    match m725.protocol.decode_key_action(code) {
+        .Some(action) => match action {
+            .Fixed(fixed) => fixed.display()
+            _ => "Unknown"
+        }
+        .None => "Unknown"
+    }
+}
+
+pub fn key_action_display(code: u32) -> str {
+    if code == 0 { return "Unassigned" }
+    match m725.protocol.decode_key_action(code) {
+        .Some(action) => m725.protocol.action_display(action)
+        .None => "Unknown"
+    }
+}
+
+pub fn key_action_display_with_library(code: u32, library: [m725.protocol.Macro]) -> str {
+    if code == 0 { return "Unassigned" }
+    match m725.protocol.macro_ref_display(code, library) {
+        .Some(display) => return display
+        .None => {}
+    }
+    match m725.protocol.decode_key_action(code) {
+        .Some(action) => m725.protocol.action_display(action)
+        .None => "Unknown"
+    }
+}
+
+pub fn key_action_support(code: u32) -> Option<m725.protocol.Support> {
+    if code == 0 { return .None }
+    match m725.protocol.decode_key_action(code) {
+        .Some(action) => .Some(m725.protocol.action_support(action))
+        .None => .None
+    }
+}
+
+pub fn key_action_change_label(code: u32) -> str {
+    if code == 0 { return "Empty" }
+    match m725.protocol.decode_key_action(code) {
+        .Some(action) => m725.protocol.action_display(action)
+        .None => "0x${std.text.fmt_hex_u64_upper(code.to_u64(), 6)} (unknown)"
+    }
+}
+
+pub fn key_action_change_label_with_library(code: u32, library: [m725.protocol.Macro]) -> str {
+    if code == 0 { return "Empty" }
+    match m725.protocol.macro_ref_display(code, library) {
+        .Some(display) => return display
+        .None => {}
+    }
+    match m725.protocol.decode_key_action(code) {
+        .Some(action) => m725.protocol.action_display(action)
+        .None => "0x${std.text.fmt_hex_u64_upper(code.to_u64(), 6)} (unknown)"
+    }
+}
+
+pub fn record_physical_label(index: u64) -> str {
+    match index {
+        0 => "Left click"
+        1 => "Middle click"
+        2 => "Right click"
+        3 => "Forward side button"
+        4 => "Back side button"
+        5 => "DPI cycle button"
+        other => "Record ${other}"
+    }
+}
+
+pub fn rgb_hex(rgb: [u8; 3]) -> str {
+    "#${m725.protocol.hex2(rgb[0])}${m725.protocol.hex2(rgb[1])}${m725.protocol.hex2(rgb[2])}"
+}
+
+priv fn polling_label(rate: Option<m725.protocol.PollingRate>, raw: u8) -> str {
+    match rate {
+        .Some(r) => "${format_thousands(r.hz().to_u32())} Hz"
+        .None => "unknown (0x${m725.protocol.hex2(raw)})"
+    }
+}
+
+priv fn debounce_label(debounce: Option<m725.protocol.Debounce>, raw: u8) -> str {
+    match debounce {
+        .Some(d) => "${d.ms()} ms"
+        .None => "unknown (0x${m725.protocol.hex2(raw)})"
+    }
+}
+
+priv fn sleep_minutes_label(field: m725.protocol.SleepField, minutes: u8) -> str {
+    let opts = m725.protocol.sleep_options(field)
+    let listed = false
+    for option in opts {
+        if option.minutes == minutes { listed = true }
+    }
+    if listed {
+        "${minutes} min"
+    } else {
+        "${minutes} min (unlisted, preserved)"
+    }
+}
+
+priv fn active_label(index: u8) -> str {
+    if index.to_u64() < m725.protocol.PRESET_COUNT {
+        "Dpi${index + 1}"
+    } else {
+        "invalid (${index})"
+    }
+}
+
+priv fn enabled_label(raw: u8) -> str {
+    match raw {
+        0x00 => "disabled"
+        0x01 => "enabled"
+        other => "byte 0x${m725.protocol.hex2(other)}"
+    }
+}
+
+priv fn dpi_label(decoded: Option<u32>, encoded: u16) -> str {
+    match decoded {
+        .Some(dpi) => format_thousands(dpi)
+        .None => "invalid encoding 0x${std.text.fmt_hex_u64_upper(encoded.to_u64(), 4)}"
+    }
+}

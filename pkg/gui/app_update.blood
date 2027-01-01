@@ -1,0 +1,805 @@
+namespace m725.gui
+
+// Native GUI message update.
+
+priv fn app_clone_events(src: [m725.protocol.MacroEvent]) -> Vec<m725.protocol.MacroEvent> {
+    let out: Vec<m725.protocol.MacroEvent> = []
+    for i in 0..src.len() { out.push(src[i]) }
+    out
+}
+
+priv fn app_trim(s: str) -> str {
+    std.text.trim(s).clone()
+}
+
+pub fn app_update(
+    mut state: AppState,
+    move msg: Msg,
+    mut _cmds: ui.Cmds<Msg>,
+) needs { DeviceIo, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match move msg {
+        .Noop => {}
+        .Nav(page) => state.page = page
+        .Refresh => app_refresh_request(mut state)
+        .ConfirmRead => app_refresh(mut state)
+        .Discard => app_discard(mut state)
+        .Apply => app_apply_pending(mut state)
+        .DismissToast => state.toast = .None
+        .CloseModal => {
+            state.modal = .None
+            state.modal_error = .None
+        }
+        .ConfirmModal => app_confirm_modal(mut state)
+        .SetThemeMode(index) => app_set_theme(mut state, index)
+        .ToggleThemeMenu => state.theme_open = !state.theme_open
+        .RestorePageDefaults(page) => app_restore_page_defaults(mut state, page)
+        .RestoreAppDefaults => app_restore_app_defaults(mut state)
+        .SaveBackup => app_save_backup(mut state)
+        .RestoreBackup(index) => app_request_restore_backup(mut state, index)
+        .DeleteBackup(index) => app_request_delete_backup(mut state, index)
+        .RestoreProfile(index) => app_request_restore_profile(mut state, index)
+        .SaveProfileOpen => {
+            if state.profile_name.len() == 0 {
+                state.profile_name = suggest_profile_name(state.profiles)
+            }
+            state.modal = .Some(.SaveProfile)
+        }
+        .RenameProfileOpen(index) => app_open_profile_modal(mut state, index, 0u64)
+        .CopyProfileOpen(index) => app_open_profile_modal(mut state, index, 1u64)
+        .ResetProfileOpen(index) => app_open_profile_modal(mut state, index, 2u64)
+        .ExportProfileOpen(index) => app_open_profile_modal(mut state, index, 3u64)
+        .ImportProfileOpen => {
+            state.import_path = ""
+            state.import_name = ""
+            state.modal = .Some(.ImportProfile)
+        }
+        .DeleteProfileOpen(index) => app_open_profile_modal(mut state, index, 4u64)
+        .SetProfileName(value) => state.profile_name = value
+        .SetExportPath(value) => state.export_path = value
+        .SetImportPath(value) => state.import_path = value
+        .SetImportName(value) => state.import_name = value
+        .SetActivePreset(index) => app_draft_result(mut state, { mut d => d.set_active_preset(index) })
+        .TogglePresetEnabled(index) => app_toggle_preset_enabled(mut state, index)
+        .SetPresetDpi(index, value) => app_set_preset_dpi(mut state, index, value)
+        .SetPresetR(index, value) => app_set_preset_rgb_channel(mut state, index, 0u64, value)
+        .SetPresetG(index, value) => app_set_preset_rgb_channel(mut state, index, 1u64, value)
+        .SetPresetB(index, value) => app_set_preset_rgb_channel(mut state, index, 2u64, value)
+        .TogglePresetColor(index) => {
+            state.preset_color_edit = match state.preset_color_edit {
+                .Some(open) => if open == index { .None } else { .Some(index) }
+                .None => .Some(index)
+            }
+        }
+        .SetPolling(index) => app_set_polling(mut state, index)
+        .SetDebounce(index) => app_set_debounce(mut state, index)
+        .ToggleSleepMenu(field) => {
+            state.sleep_open = match state.sleep_open {
+                .Some(open) => if open == field { .None } else { .Some(field) }
+                .None => .Some(field)
+            }
+        }
+        .PickSleep(field, option) => app_pick_sleep(mut state, field, option)
+        .OpenButtonAction(record) => {
+            state.action_group = 0u64
+            state.modal = .Some(.ButtonAction { record })
+        }
+        .PickActionGroup(group) => state.action_group = group
+        .PickAction(group, choice) => app_pick_action(mut state, group, choice)
+        .MacroNew => app_macro_new(mut state)
+        .MacroSelect(index) => app_macro_select(mut state, index)
+        .SetMacroName(value) => state.editor_name = value
+        .SetMacroGroup(group) => state.macro_key_group = group
+        .SetMacroRelease(index) => app_set_macro_release(mut state, index)
+        .MacroAddKey(code, button) => app_macro_add_key(mut state, code, button)
+        .MacroDeleteRow(row) => app_macro_delete_row(mut state, row)
+        .MacroSave => app_macro_save(mut state)
+        .MacroRevert => app_macro_revert(mut state)
+        .DeleteMacroOpen(index) => {
+            state.modal = .Some(.ConfirmDeleteMacro { index })
+        }
+        .ExportMacroOpen(index) => {
+            state.export_path = match index < state.macros.len() {
+                true => default_export_path(macros_dir(), state.macros[index].name)
+                false => ""
+            }
+            state.modal = .Some(.ExportMacro { index })
+        }
+        .ImportMacroOpen => {
+            state.import_path = ""
+            state.modal = .Some(.ImportMacro)
+        }
+        .StartRecord => {
+            state.recorder = .Some(recorder_state_new())
+            state.modal = .Some(.Recorder)
+        }
+        .RecordKey(code, button) => app_record_key(mut state, code, button)
+        .RecordStop => app_record_stop(mut state)
+        .OpenMouseProperties => {
+            match open_mouse_properties() {
+                .Ok(_) => {}
+                .Err(e) => app_toast(mut state, .Error, "Mouse settings", [e])
+            }
+        }
+    }
+}
+
+priv fn suggest_profile_name(profiles: [ProfileEntry]) -> str {
+    for n in 1..=999u32 {
+        let candidate = "Profile ${n}"
+        let taken = false
+        for i in 0..profiles.len() {
+            if std.text.lower(profiles[i].name) == std.text.lower(candidate) {
+                taken = true
+            }
+        }
+        if !taken { return candidate }
+    }
+    "Profile".clone()
+}
+
+pub fn app_draft_call(mut state: AppState, f: |mut Draft| -> ()) {
+    match move state.draft {
+        .Some(d) => {
+            f(mut d)
+            state.draft = .Some(d)
+        }
+        .None => state.draft = .None
+    }
+}
+
+pub fn app_draft_result(mut state: AppState, f: |mut Draft| -> Result<(), str>) {
+    match move state.draft {
+        .Some(d) => {
+            let result = f(mut d)
+            state.draft = .Some(d)
+            match result {
+                .Ok(_) => state.inline_error = .None
+                .Err(e) => state.inline_error = .Some(e)
+            }
+        }
+        .None => state.draft = .None
+    }
+}
+
+priv fn app_discard(mut state: AppState) {
+    app_draft_call(mut state, { mut d => d.discard() })
+    state.inline_error = .None
+    state.preset_color_edit = .None
+}
+
+priv fn app_set_theme(mut state: AppState, index: u64) needs { std.sys.Env, std.sys.Fs } {
+    let mode = theme_mode_from_index(index)
+    state.theme_mode = mode
+    state.theme_open = false
+    match save_mode(mode) {
+        .Ok(_) => {}
+        .Err(e) => state.inline_error = .Some(e)
+    }
+}
+
+priv fn app_restore_page_defaults(mut state: AppState, page: Page) {
+    app_draft_result(mut state, { mut d => restore_page_defaults(mut d, page) })
+}
+
+priv fn app_restore_app_defaults(mut state: AppState) needs { std.sys.Env, std.sys.Fs } {
+    app_draft_result(mut state, { mut d => d.restore_all_defaults() })
+    state.theme_mode = .Dark
+    state.preset_color_edit = .None
+    match save_mode(.Dark) {
+        .Ok(_) => {}
+        .Err(e) => state.inline_error = .Some(e)
+    }
+}
+
+priv fn app_take_modal(mut state: AppState) -> Option<AppModal> {
+    match move state.modal {
+        .Some(modal) => {
+            state.modal = .None
+            .Some(modal)
+        }
+        .None => {
+            state.modal = .None
+            .None
+        }
+    }
+}
+
+priv fn app_fail_modal(mut state: AppState, message: str) {
+    state.modal_error = .Some(message.clone())
+}
+
+priv fn app_save_backup(mut state: AppState) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if state.busy.is_some() { return }
+    let snapshot = match state.snapshot {
+        .Some(s) => s
+        .None => {
+            app_toast(mut state, .Error, "Could not save backup", ["No mouse state is loaded.".clone()])
+            return
+        }
+    }
+    let backup = m725.cli.Backup.from_snapshot(snapshot)
+    let name = save_backup(backups_dir(), backup, app_now_secs()) catch {
+        e => {
+            app_toast(mut state, .Error, "Could not save backup", [e.message])
+            return
+        }
+    }
+    app_reload_backups(mut state)
+    let lines: Vec<str> = [name]
+    app_toast(mut state, .Success, "Backup saved", lines)
+}
+
+priv fn app_request_restore_backup(mut state: AppState, index: u64) needs { std.sys.Env } {
+    if state.busy.is_some() { return }
+    if index >= state.backups.len() { return }
+    let entry = state.backups[index].clone()
+    state.modal_error = .None
+    state.modal = .Some(.ConfirmRestore {
+        path: entry.path
+        label: entry.file_name
+        profile: .None
+    })
+}
+
+priv fn app_request_delete_backup(mut state: AppState, index: u64) {
+    if state.busy.is_some() { return }
+    if index >= state.backups.len() { return }
+    let entry = state.backups[index].clone()
+    state.modal_error = .None
+    state.modal = .Some(.ConfirmDeleteBackup {
+        path: entry.path
+        file_name: entry.file_name
+    })
+}
+
+priv fn app_request_restore_profile(mut state: AppState, index: u64) needs { std.sys.Env } {
+    if state.busy.is_some() { return }
+    if index >= state.profiles.len() { return }
+    let entry = state.profiles[index].clone()
+    state.modal_error = .None
+    state.modal = .Some(.ConfirmRestore {
+        path: entry.path
+        label: profile_restore_label(entry.name.clone())
+        profile: .Some(entry.name)
+    })
+}
+
+priv fn app_open_profile_modal(mut state: AppState, index: u64, kind: u64) needs { std.sys.Env } {
+    if state.busy.is_some() { return }
+    if index >= state.profiles.len() { return }
+    let entry = state.profiles[index].clone()
+    state.modal_error = .None
+    match kind {
+        0u64 => {
+            state.profile_name = entry.name.clone()
+            state.modal = .Some(.RenameProfile { path: entry.path, name: entry.name })
+        }
+        1u64 => {
+            state.profile_name = copy_name_suggestion(entry.name.clone())
+            state.modal = .Some(.CopyProfile { path: entry.path, name: entry.name })
+        }
+        2u64 => state.modal = .Some(.ConfirmResetProfile { path: entry.path, name: entry.name }),
+        3u64 => {
+            state.export_path = profile_default_export_path(profiles_dir(), entry.name.clone())
+            state.modal = .Some(.ExportProfile { path: entry.path, name: entry.name })
+        }
+        _ => state.modal = .Some(.ConfirmDeleteProfile { path: entry.path, name: entry.name }),
+    }
+}
+
+pub fn app_confirm_modal(mut state: AppState) needs { DeviceIo, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let modal = app_take_modal(mut state)
+    let taken = match modal {
+        .Some(m) => m
+        .None => return
+    }
+    match taken {
+        .ConfirmDiscardAndRead => app_refresh(mut state)
+        .ConfirmRestore { path, label, profile } => {
+            let backup = read_backup(path.clone()) catch {
+                e => {
+                    app_fail_modal(mut state, e.message)
+                    state.modal = .Some(.ConfirmRestore { path, label, profile })
+                    return
+                }
+            }
+            app_restore_apply(mut state, backup, label, profile)
+        }
+        .SaveProfile => {
+            let snapshot = match state.snapshot {
+                .Some(s) => s
+                .None => {
+                    app_fail_modal(mut state, "No mouse state is loaded.".clone())
+                    state.modal = .Some(.SaveProfile)
+                    return
+                }
+            }
+            let backup = m725.cli.Backup.from_snapshot(snapshot)
+            let name = state.profile_name.clone()
+            let entry = save_profile(profiles_dir(), backup, name, app_now_secs()) catch {
+                e => {
+                    app_fail_modal(mut state, e.message)
+                    state.modal = .Some(.SaveProfile)
+                    return
+                }
+            }
+            state.profile_name = "".clone()
+            state.modal_error = .None
+            app_reload_profiles(mut state)
+            let lines: Vec<str> = [entry.name]
+            app_toast(mut state, .Success, "Profile saved", lines)
+        }
+        .RenameProfile { path, name } => {
+            let new_name = state.profile_name.clone()
+            let result = rename_profile(path, new_name) catch {
+                e => {
+                    app_fail_modal(mut state, e.message)
+                    state.modal = .Some(.RenameProfile { path, name })
+                    return
+                }
+            }
+            let renamed = result.1
+            app_reload_profiles(mut state)
+            match state.selected_profile {
+                .Some(selected) => {
+                    if selected == name { state.selected_profile = .Some(renamed.clone()) }
+                }
+                .None => {}
+            }
+            state.modal_error = .None
+            state.profile_name = "".clone()
+            let lines: Vec<str> = [renamed]
+            app_toast(mut state, .Success, "Profile renamed", lines)
+        }
+        .CopyProfile { path, name } => {
+            let new_name = state.profile_name.clone()
+            let entry = copy_profile(profiles_dir(), path, new_name, app_now_secs()) catch {
+                e => {
+                    app_fail_modal(mut state, e.message)
+                    state.modal = .Some(.CopyProfile { path, name })
+                    return
+                }
+            }
+            app_reload_profiles(mut state)
+            state.modal_error = .None
+            state.profile_name = "".clone()
+            let lines: Vec<str> = [entry.name]
+            app_toast(mut state, .Success, "Profile copied", lines)
+        }
+        .ConfirmResetProfile { path, name } => {
+            let result = reset_profile_to_defaults(path) catch {
+                e => {
+                    app_fail_modal(mut state, e.message)
+                    state.modal = .Some(.ConfirmResetProfile { path, name })
+                    return
+                }
+            }
+            let new_name = result.1
+            app_reload_profiles(mut state)
+            state.modal_error = .None
+            let lines: Vec<str> = [new_name]
+            app_toast(mut state, .Success, "Profile reset to defaults", lines)
+        }
+        .ExportProfile { path, name } => {
+            let target = state.export_path.clone()
+            let result = read_profile(path.clone()) catch {
+                e => {
+                    app_fail_modal(mut state, e.message)
+                    state.modal = .Some(.ExportProfile { path, name })
+                    return
+                }
+            }
+            profile_write_export_file(target.clone(), result.0, result.1, app_now_secs()) catch {
+                e => {
+                    app_fail_modal(mut state, e.message)
+                    state.modal = .Some(.ExportProfile { path, name })
+                    return
+                }
+            }
+            state.modal_error = .None
+            let lines: Vec<str> = [target]
+            app_toast(mut state, .Success, "Profile exported", lines)
+        }
+        .ImportProfile => {
+            let source = state.import_path.clone()
+            let raw_name = state.import_name.clone()
+            let trimmed = std.text.trim(raw_name)
+            let save_as: Option<str> = if trimmed.len() > 0 { .Some(trimmed.clone()) } else { .None }
+            let entry = import_profile_file(profiles_dir(), source, save_as, app_now_secs()) catch {
+                e => {
+                    app_fail_modal(mut state, e.message)
+                    state.modal = .Some(.ImportProfile)
+                    return
+                }
+            }
+            state.modal_error = .None
+            app_reload_profiles(mut state)
+            let lines: Vec<str> = [entry.name]
+            app_toast(mut state, .Success, "Profile imported", lines)
+        }
+        .ConfirmDeleteProfile { path, name } => {
+            delete_profile(path) catch {
+                e => {
+                    app_fail_modal(mut state, e.message)
+                    state.modal = .Some(.ConfirmDeleteProfile { path, name })
+                    return
+                }
+            }
+            app_reload_profiles(mut state)
+            state.modal_error = .None
+            match state.selected_profile {
+                .Some(selected) => {
+                    if selected == name { state.selected_profile = .None }
+                }
+                .None => {}
+            }
+            let lines: Vec<str> = [name]
+            app_toast(mut state, .Success, "Profile deleted", lines)
+        }
+        .ConfirmDeleteBackup { path, file_name } => {
+            delete_backup(path) catch {
+                e => {
+                    app_fail_modal(mut state, e.message)
+                    state.modal = .Some(.ConfirmDeleteBackup { path, file_name })
+                    return
+                }
+            }
+            app_reload_backups(mut state)
+            state.modal_error = .None
+            let lines: Vec<str> = [file_name]
+            app_toast(mut state, .Success, "Backup deleted", lines)
+        }
+        other => app_confirm_macro_modal(mut state, other),
+    }
+}
+
+priv fn app_macro_remove_at(macros: Vec<m725.protocol.Macro>, index: u64) -> Vec<m725.protocol.Macro> {
+    let out: Vec<m725.protocol.Macro> = []
+    for i in 0..macros.len() {
+        if i != index {
+            out.push(macros[i].clone())
+        }
+    }
+    out
+}
+
+priv fn app_confirm_macro_modal(
+    mut state: AppState,
+    modal: AppModal,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    match modal {
+        .ConfirmDeleteMacro { index } => {
+            if index >= state.macros.len() { return }
+            let updated = app_macro_remove_at(state.macros, index)
+            state.macros = updated
+            app_draft_call(mut state, { mut d => {
+                let _ = d.apply_macro_deleted(index)
+            }})
+            app_save_macros(mut state)
+            state.selected_macro = .None
+            state.editor_new = true
+            state.editor_name = suggest_macro_name(state.macros)
+            state.editor_events = []
+            state.editor_selected_row = .None
+            state.recorder = .None
+            state.modal_error = .None
+            app_toast(mut state, .Success, "Macro deleted", ["The macro library was updated.".clone()])
+        }
+        .ExportMacro { index } => {
+            if index >= state.macros.len() { return }
+            let target = state.export_path.clone()
+            let macro_ = state.macros[index].clone()
+            write_export_file(target.clone(), macro_) catch {
+                e => {
+                    app_fail_modal(mut state, e.message)
+                    state.modal = .Some(.ExportMacro { index })
+                    return
+                }
+            }
+            state.modal_error = .None
+            let lines: Vec<str> = [target]
+            app_toast(mut state, .Success, "Macro exported", lines)
+        }
+        .ImportMacro => {
+            let now = app_now_secs()
+            let base = app_clone_macros(state.macros)
+            let result = import_macro_file(mut base, state.import_path.clone(), now, 0u64) catch {
+                e => {
+                    app_fail_modal(mut state, e.message)
+                    state.modal = .Some(.ImportMacro)
+                    return
+                }
+            }
+            let index = result.0
+            let imported = result.1
+            let name = imported.name.clone()
+            let events = imported.events.clone()
+            state.macros.push(imported)
+            app_save_macros(mut state)
+            state.selected_macro = .Some(index)
+            state.editor_new = false
+            state.editor_name = name
+            state.editor_events = events
+            state.editor_selected_row = .None
+            state.modal_error = .None
+            let lines: Vec<str> = [state.editor_name.clone()]
+            app_toast(mut state, .Success, "Macro imported", lines)
+        }
+        _ => {}
+    }
+}
+
+priv fn app_toggle_preset_enabled(mut state: AppState, index: u64) {
+    app_draft_result(mut state, { mut d => match d.preset(index) {
+        .Ok(p) => d.set_preset_enabled(index, !p.is_enabled()),
+        .Err(_) => .Err("Preset index out of range.")
+    }})
+}
+
+priv fn app_set_preset_dpi(mut state: AppState, index: u64, value: f32) {
+    let clamped = if value < 100.0 { 100.0 } else if value > 26000.0 { 26000.0 } else { value }
+    let rounded = std.f64.round(clamped.to_f64()).to_u32()
+    let snapped = rounded - (rounded % 50u32)
+    let dpi = if snapped < 100u32 { 100u32 } else { snapped }
+    app_draft_result(mut state, { mut d => d.set_preset_dpi(index, dpi) })
+}
+
+priv fn app_set_preset_rgb_channel(mut state: AppState, index: u64, channel: u64, value: f32) {
+    let clamped = if value < 0.0 { 0.0 } else if value > 255.0 { 255.0 } else { value }
+    let byte = std.f64.round(clamped.to_f64()).to_u8()
+    app_draft_result(mut state, { mut d => match d.preset(index) {
+        .Ok(p) => {
+            let rgb: [u8; 3] = if channel == 0u64 {
+                [byte, p.rgb[1], p.rgb[2]]
+            } else if channel == 1u64 {
+                [p.rgb[0], byte, p.rgb[2]]
+            } else {
+                [p.rgb[0], p.rgb[1], byte]
+            }
+            d.set_preset_rgb(index, rgb)
+        }
+        .Err(_) => .Err("Preset index out of range.")
+    }})
+}
+
+priv fn app_set_polling(mut state: AppState, index: u64) {
+    match m725.protocol.PollingRate.from_code(index.to_u8()) {
+        .Some(rate) => app_draft_call(mut state, { mut d => d.set_polling(rate) })
+        .None => {}
+    }
+}
+
+priv fn app_set_debounce(mut state: AppState, index: u64) {
+    match m725.protocol.Debounce.from_code(index.to_u8()) {
+        .Some(debounce) => app_draft_call(mut state, { mut d => d.set_debounce(debounce) })
+        .None => {}
+    }
+}
+
+priv fn app_pick_sleep(mut state: AppState, field_index: u64, option_index: u64) {
+    if field_index >= m725.protocol.SLEEP_FIELDS.len() { return }
+    let field = m725.protocol.SLEEP_FIELDS[field_index]
+    let options = m725.protocol.sleep_options(field)
+    if option_index >= options.len() { return }
+    let minutes = options[option_index].minutes
+    app_draft_result(mut state, { mut d => d.set_sleep_minutes(field, minutes) })
+    state.sleep_open = .None
+}
+
+priv fn app_pick_action(mut state: AppState, group: u64, choice: u64) {
+    let record = match state.modal {
+        .Some(.ButtonAction { record }) => record
+        _ => return
+    }
+    let groups = action_groups_with_library(state.macros)
+    if group >= groups.len() { return }
+    if choice >= groups[group].1.len() { return }
+    let picked = groups[group].1[choice].clone()
+    let release = state.macro_release
+    app_draft_result(mut state, { mut d => match picked {
+        .Macro(index) => d.set_macro_assignment(record, index.to_u8(), release),
+        other => {
+            let code = d.keymap().code(record) catch { _ => 0u32 }
+            let decoded = m725.protocol.decode_key_action(code)
+            let action = resolve_choice(other, decoded)
+            d.set_action(record, action)
+        }
+    }})
+    if state.inline_error.is_none() {
+        state.modal = .None
+    }
+}
+
+priv fn app_macro_new(mut state: AppState) {
+    if state.macros_error.is_some() { return }
+    state.editor_new = true
+    state.selected_macro = .None
+    state.editor_name = suggest_macro_name(state.macros)
+    state.editor_events = []
+    state.editor_selected_row = .None
+    state.inline_error = .None
+    state.recorder = .None
+}
+
+priv fn app_macro_select(mut state: AppState, index: u64) {
+    if index >= state.macros.len() { return }
+    let entry = state.macros[index].clone()
+    state.editor_new = false
+    state.selected_macro = .Some(index)
+    state.editor_name = entry.name
+    state.editor_events = entry.events
+    state.editor_selected_row = .None
+    state.inline_error = .None
+    state.recorder = .None
+}
+
+priv fn app_set_macro_release(mut state: AppState, index: u64) {
+    if index >= m725.protocol.MACRO_RELEASES.len() { return }
+    state.macro_release = m725.protocol.MACRO_RELEASES[index]
+}
+
+priv fn app_macro_add_key(mut state: AppState, code: u8, button: u8) {
+    state.editor_events.push(m725.protocol.MacroEvent { delay_ms: 0u16, code, button, down: true })
+    state.editor_selected_row = .Some(state.editor_events.len() - 1)
+    state.inline_error = .None
+}
+
+priv fn app_macro_delete_row(mut state: AppState, row: u64) {
+    if row >= state.editor_events.len() { return }
+    let out: Vec<m725.protocol.MacroEvent> = []
+    for i in 0..state.editor_events.len() {
+        if i != row { out.push(state.editor_events[i]) }
+    }
+    state.editor_events = out
+    state.editor_selected_row = .None
+    state.inline_error = .None
+}
+
+priv fn app_macro_revert(mut state: AppState) {
+    if state.editor_new {
+        state.editor_name = suggest_macro_name(state.macros)
+        state.editor_events = []
+    } else {
+        match state.selected_macro {
+            .Some(index) => {
+                if index < state.macros.len() {
+                    let entry = state.macros[index].clone()
+                    state.editor_name = entry.name
+                    state.editor_events = entry.events
+                }
+            }
+            .None => {}
+        }
+    }
+    state.editor_selected_row = .None
+    state.inline_error = .None
+    state.recorder = .None
+}
+
+priv fn app_macro_save(mut state: AppState) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if state.macros_error.is_some() { return }
+    let renaming: Option<u64> = if state.editor_new { .None } else { state.selected_macro }
+    let name = validate_macro_name(state.editor_name.clone(), state.macros, renaming) catch {
+        e => {
+            state.inline_error = .Some(e.message)
+            return
+        }
+    }
+    match macro_editor_payload_error(state.macros, state.editor_new, state.selected_macro, app_clone_events(state.editor_events)) {
+        .Some(message) => {
+            state.inline_error = .Some(message)
+            return
+        }
+        .None => {}
+    }
+    let events = app_clone_events(state.editor_events)
+    if state.editor_new {
+        if state.macros.len() >= MACRO_MAX_COUNT {
+            state.inline_error = .Some("The library already has ${MACRO_MAX_COUNT} macros; delete one before adding another.")
+            return
+        }
+        let now = app_now_secs()
+        let guid = fresh_guid(state.macros, now, 0u64)
+        let index = state.macros.len()
+        let saved_name = name.clone()
+        state.macros.push(m725.protocol.Macro { guid, name, events })
+        state.selected_macro = .Some(index)
+        state.editor_new = false
+        state.editor_name = saved_name
+    } else {
+        match state.selected_macro {
+            .Some(index) => {
+                if index >= state.macros.len() {
+                    state.inline_error = .Some("Select a macro to save.")
+                    return
+                }
+                state.macros[index].name = name
+                state.macros[index].events = events
+            }
+            .None => {
+                state.inline_error = .Some("Select a macro to save.")
+                return
+            }
+        }
+    }
+    if !app_save_macros(mut state) {
+        let err = state.macros_error.clone()
+        state.inline_error = err
+        return
+    }
+    state.inline_error = .None
+    let lines: Vec<str> = [state.editor_name.clone()]
+    app_toast(mut state, .Success, "Macro saved", lines)
+}
+
+priv fn app_take_recorder(mut state: AppState) -> Option<RecorderState> {
+    match move state.recorder {
+        .Some(rec) => {
+            state.recorder = .None
+            .Some(rec)
+        }
+        .None => {
+            state.recorder = .None
+            .None
+        }
+    }
+}
+
+priv fn app_record_key(mut state: AppState, code: u8, button: u8) {
+    let taken = app_take_recorder(mut state)
+    let rec = match taken {
+        .Some(r) => r
+        .None => return
+    }
+    if rec.cap_reached {
+        state.recorder = .Some(rec)
+        return
+    }
+    let down = if code == m725.protocol.MACRO_EVENT_MOUSE && button >= 1u8 && button <= 3u8 {
+        let slot = (button - 1u8).to_u64()
+        let next = !rec.mouse_down[slot]
+        rec.mouse_down[slot] = next
+        next
+    } else {
+        let mut_down = true
+        let n = rec.events.len()
+        if n > 0 {
+            let last = rec.events[n - 1]
+            if last.code == code && last.button == button && last.down {
+                mut_down = false
+            }
+        }
+        mut_down
+    }
+    let elapsed = rec.last_event_elapsed_ms + 40.0
+    let events = app_clone_events(state.editor_events)
+    let ok = recorder_push_event(mut rec, state.macros, state.editor_new, state.selected_macro, events, code, button, down, elapsed)
+    if !ok {
+        rec.ignored_hint = .Some("The macro is full; recording stopped.".clone())
+    }
+    state.recorder = .Some(rec)
+}
+
+priv fn app_record_stop(mut state: AppState) {
+    let taken = app_take_recorder(mut state)
+    let rec = match taken {
+        .Some(r) => r
+        .None => {
+            state.modal = .None
+            state.modal_error = .None
+            return
+        }
+    }
+    if rec.events.len() > 0 {
+        let start = state.editor_events.len()
+        for i in 0..rec.events.len() {
+            state.editor_events.push(rec.events[i])
+        }
+        state.editor_selected_row = .Some(start)
+        state.inline_error = .None
+    }
+    state.recorder = .None
+    state.modal = .None
+    state.modal_error = .None
+}
+

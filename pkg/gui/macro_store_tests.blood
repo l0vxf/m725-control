@@ -1,0 +1,338 @@
+namespace m725.gui
+
+// Tests mirrored from crates/m725-gui/tests/macro_store.rs.
+
+priv fn mac(name: str, events: Vec<m725.protocol.MacroEvent>) -> m725.protocol.Macro {
+    m725.protocol.Macro { guid: "guid_${name}", name: name.clone(), events: events.clone() }
+}
+
+priv fn name_err(raw: str, lib: [m725.protocol.Macro], renaming: Option<u64>) -> str {
+    match (try validate_macro_name(raw, lib, renaming)) {
+        .Ok(_) => "ok"
+        .Err(e) => e.message.clone()
+    }
+}
+
+priv fn lib_err(macros: [m725.protocol.Macro]) -> str {
+    match (try validate_library(macros)) {
+        .Ok(_) => "ok"
+        .Err(e) => e.message.clone()
+    }
+}
+
+priv fn save_err(dir: str, macros: [m725.protocol.Macro]) -> str needs { std.sys.Fs } {
+    match (try save_library(dir, macros)) {
+        .Ok(_) => "ok"
+        .Err(e) => e.message.clone()
+    }
+}
+
+priv fn load_err(dir: str) -> str needs { std.sys.Fs } {
+    match (try load_library(dir)) {
+        .Ok(_) => "ok"
+        .Err(e) => e.message.clone()
+    }
+}
+
+priv fn import_err(mut library: Vec<m725.protocol.Macro>, text: str, secs: u64, millis: u64) -> str {
+    match (try import_macro(mut library, text, secs, millis)) {
+        .Ok(_) => "ok"
+        .Err(e) => e.message.clone()
+    }
+}
+
+priv fn import_file_err(mut library: Vec<m725.protocol.Macro>, source: str) -> str needs { std.sys.Fs } {
+    match (try import_macro_file(mut library, source, 1, 0)) {
+        .Ok(_) => "ok"
+        .Err(e) => e.message.clone()
+    }
+}
+
+priv fn export_err(path: str, macro_: m725.protocol.Macro) -> str needs { std.sys.Fs } {
+    match (try write_export_file(path, macro_)) {
+        .Ok(_) => "ok"
+        .Err(e) => e.message.clone()
+    }
+}
+
+priv fn abc_macro(name: str) -> m725.protocol.Macro {
+    mac(name, [
+        m725.protocol.MacroEvent.key(453, 0x04, true),
+        m725.protocol.MacroEvent.key(0, 0x04, false),
+        m725.protocol.MacroEvent.key(125, 0x05, true),
+        m725.protocol.MacroEvent.key(1031, 0x05, false),
+    ])
+}
+
+priv fn one_step(name: str) -> m725.protocol.Macro {
+    mac(name, [m725.protocol.MacroEvent.key(0, 4, true)])
+}
+
+priv fn observed_mac_text() -> str {
+    let text = "{\r\n"
+    text.push("  \"Events\": [\r\n")
+    text.push("    {\r\n      \"Action\": \"down\",\r\n      \"Button\": 4,\r\n      \"Delay\": \"453\",\r\n      \"Type\": 10\r\n    },\r\n")
+    text.push("    {\r\n      \"Action\": \"up\",\r\n      \"Button\": 4,\r\n      \"Delay\": \"0\",\r\n      \"Type\": 10\r\n    }\r\n")
+    text.push("  ],\r\n")
+    text.push("  \"Guid\": \"2026_12_27_17_22_58_250\",\r\n")
+    text.push("  \"MacroName\": \"macro_1\",\r\n")
+    text.push("  \"Version\": 64\r\n}")
+    text
+}
+
+priv fn write_text(path: str, text: str) needs { std.sys.Fs } {
+    std.sys.write_text(path, text) catch { _ => assert false }
+}
+
+test "layout_helpers_point_at_our_own_folders" {
+    let base = "data-root"
+    let dir = macros_dir_under(base)
+    assert dir == std.path.join(base, "macros")
+    assert library_path(dir) == std.path.join(std.path.join(base, "macros"), "macros.json")
+    assert exports_dir(dir) == std.path.join(std.path.join(base, "exports"), "macros")
+    assert default_export_path(dir, "macro_1") == std.path.join(std.path.join(std.path.join(base, "exports"), "macros"), "macro_1.mac")
+}
+
+test "name_rules_follow_the_original_ten_character_limit" {
+    let lib = [mac("macro_1", [m725.protocol.MacroEvent.key(0, 4, true)]), mac("Gaming", [m725.protocol.MacroEvent.key(0, 4, true)])]
+    assert validate_macro_name("  macro_2  ", lib, .None)? == "macro_2"
+    assert validate_macro_name("x", lib, .None)? == "x"
+    assert validate_macro_name("1234567890", lib, .None)? == "1234567890"
+    assert name_err("", lib, .None).contains("Enter")
+    assert name_err("   ", lib, .None).contains("Enter")
+    assert name_err("12345678901", lib, .None).contains("10 characters")
+    assert name_err("a\tb", lib, .None).contains("control")
+    assert name_err("a\u{7f}b", lib, .None).contains("control")
+    assert name_err("MACRO_1", lib, .None).contains("already exists")
+    assert name_err("gaming", lib, .None).contains("already exists")
+    assert validate_macro_name("gaming", lib, .Some(1))? == "gaming"
+    assert name_err("macro_1", lib, .Some(1)).contains("already exists")
+    assert validate_macro_name("éééééééééé", lib, .None)? == "éééééééééé"
+    assert name_err("ééééééééééé", lib, .None) != "ok"
+    assert MACRO_MAX_NAME_CHARS == 10u64
+}
+
+test "suggested_and_import_names_pick_the_smallest_free_name" {
+    let empty: [m725.protocol.Macro] = []
+    assert suggest_macro_name(empty) == "macro_1"
+    let lib1 = [one_step("macro_1")]
+    assert suggest_macro_name(lib1) == "macro_2"
+    let lib = [one_step("macro_1"), one_step("MACRO_2")]
+    assert suggest_macro_name(lib) == "macro_3"
+    let lib = [one_step("macro_1"), one_step("macro_1_2"), one_step("LongName10")]
+    assert unique_import_name("fresh", lib) == "fresh"
+    assert unique_import_name("  fresh  ", lib) == "fresh"
+    assert unique_import_name("macro_1", lib) == "macro_1_3"
+    assert unique_import_name("LongName10", lib) == "LongName_2"
+    assert unique_import_name("", lib) == "macro_2"
+    assert unique_import_name("bad\tname", lib) == "badname"
+    let lib_long = [one_step("abcdefghij")]
+    let long = unique_import_name("abcdefghij", lib_long)
+    assert long == "abcdefgh_2"
+    assert std.text.char_count(long) == 10u64
+}
+
+test "guids_follow_the_timestamp_shape_and_avoid_collisions" {
+    let secs = 1_798_392_178u64
+    assert new_guid(secs, 250) == "2026_12_27_17_22_58_250"
+    let lib = [m725.protocol.Macro { guid: new_guid(secs, 250), name: "a", events: [m725.protocol.MacroEvent.key(0, 4, true)] }]
+    let next = fresh_guid(lib, secs, 250)
+    assert next != lib[0].guid
+    assert next == "2026_12_27_17_22_58_251"
+    let empty: [m725.protocol.Macro] = []
+    assert fresh_guid(empty, secs, 250) == "2026_12_27_17_22_58_250"
+}
+
+test "import_adds_a_macro_from_original_mac_json_with_unique_name_and_guid" {
+    let lib: Vec<m725.protocol.Macro> = []
+    let observed = observed_mac_text()
+    let idx = import_macro(mut lib, observed.clone(), 1_798_392_178, 250)?
+    assert idx == 0u64
+    assert lib[0].name == "macro_1"
+    assert lib[0].guid == "2026_12_27_17_22_58_250"
+    assert lib[0].events.len() == 2u64
+    assert lib[0].events[0] == m725.protocol.MacroEvent.key(453, 4, true)
+    assert lib[0].events[1] == m725.protocol.MacroEvent.key(0, 4, false)
+
+    let idx = import_macro(mut lib, observed, 1_798_392_178, 250)?
+    assert idx == 1u64
+    assert lib[1].name == "macro_1_2"
+    assert lib[1].guid != lib[0].guid
+    assert lib[1].guid == "2026_12_27_17_22_58_251"
+    assert lib[1].events == lib[0].events
+
+    let minimal = "{\"Events\":[{\"Action\":\"down\",\"Button\":1,\"Delay\":7,\"Type\":1}]}"
+    let idx = import_macro(mut lib, minimal, 1_798_392_178, 250)?
+    assert lib[idx].name == "macro_2"
+    assert lib[idx].guid.len() > 0
+    assert lib[idx].guid != lib[0].guid
+
+    let before = lib.clone()
+    let bads = ["", "[]", "{\"Events\":[]}", "{\"Events\":[{\"Action\":\"down\",\"Button\":9,\"Delay\":\"0\",\"Type\":1}]}"]
+    for bad in bads {
+        assert import_err(mut lib, bad, 1_798_392_178, 250) != "ok"
+        assert lib == before
+    }
+    let full: Vec<m725.protocol.Macro> = []
+    for i in 0..MACRO_MAX_COUNT {
+        full.push(one_step("m${i}"))
+    }
+    let full_err = import_err(mut full, observed_mac_text(), 1_798_392_178, 250)
+    assert full_err.contains("255")
+}
+
+test "missing_file_is_empty_and_save_round_trips_atomically" {
+    provide { std.sys.MemFs } {
+        let base = "/macrotest-roundtrip"
+        let dir = macros_dir_under(base)
+        match load_library(dir)? {
+            .None => {}
+            .Some(_) => assert false
+        }
+        let lib = [
+            abc_macro("macro_1"),
+            mac("clicks", [
+                m725.protocol.MacroEvent.mouse(109, 1, true),
+                m725.protocol.MacroEvent.mouse(0, 2, false),
+            ]),
+        ]
+        save_library(dir, lib)?
+        let loaded = match load_library(dir)? {
+            .Some(v) => v
+            .None => { assert false; lib.clone() }
+        }
+        assert loaded == lib
+        let text = std.sys.Fs.read_text(library_path(dir)) catch { _ => "" }
+        assert text.contains("\"Format\": \"m725-control-macros\"")
+        assert text.contains("\"Version\": 1")
+        assert text.contains("\"MacroName\": \"macro_1\"")
+        match (try std.sys.Fs.list(dir)) {
+            .Ok(dir_entries) => {
+                for entry in dir_entries {
+                    assert entry.name == "macros.json"
+                }
+            }
+            .Err(_) => assert false
+        }
+
+        let smaller = [abc_macro("renamed")]
+        save_library(dir, smaller)?
+        let loaded = match load_library(dir)? {
+            .Some(v) => v
+            .None => { assert false; smaller.clone() }
+        }
+        assert loaded == smaller
+
+        let empty: [m725.protocol.Macro] = []
+        save_library(dir, empty)?
+        let loaded = match load_library(dir)? {
+            .Some(v) => v
+            .None => { assert false; [abc_macro("x")] }
+        }
+        assert loaded.len() == 0u64
+    }
+}
+
+priv fn check_corrupt(dir: str, content: str, needle: str) needs { std.sys.Fs } {
+    let path = library_path(dir)
+    std.sys.write_text(path.clone(), content.clone()) catch { _ => assert false }
+    let err = load_err(dir)
+    assert err.contains(needle)
+    let after = std.sys.Fs.read_text(path) catch { _ => "" }
+    assert after == content
+}
+
+test "corrupt_or_unsupported_library_is_reported_and_never_rewritten" {
+    provide { std.sys.MemFs } {
+        let base = "/macrotest-corrupt"
+        let dir = macros_dir_under(base)
+        std.sys.Fs.make_dir_all(dir) catch { _ => assert false }
+        check_corrupt(dir, "not json at all", "not valid")
+        check_corrupt(dir, "{\"Format\":\"other\",\"Version\":1,\"Macros\":[]}", "format")
+        check_corrupt(dir, "{\"Format\":\"m725-control-macros\",\"Version\":9,\"Macros\":[]}", "version 9")
+        check_corrupt(dir, "{\"Format\":\"m725-control-macros\",\"Version\":1,\"Macros\":[{\"Guid\":\"g\",\"MacroName\":\"has spaces \",\"Events\":[{\"Action\":\"down\",\"Button\":4,\"Delay\":\"0\",\"Type\":10}]}]}", "leading or trailing spaces")
+        check_corrupt(dir, "{\"Format\":\"m725-control-macros\",\"Version\":1,\"Macros\":[{\"Guid\":\"g\",\"MacroName\":\"this_name_is_too_long\",\"Events\":[{\"Action\":\"down\",\"Button\":4,\"Delay\":\"0\",\"Type\":10}]}]}", "longer than 10")
+        check_corrupt(dir, "{\"Format\":\"m725-control-macros\",\"Version\":1,\"Macros\":[{\"Guid\":\"g\",\"MacroName\":\"same\",\"Events\":[{\"Action\":\"down\",\"Button\":4,\"Delay\":\"0\",\"Type\":10}]},{\"Guid\":\"h\",\"MacroName\":\"SAME\",\"Events\":[{\"Action\":\"down\",\"Button\":4,\"Delay\":\"0\",\"Type\":10}]}]}", "unique")
+        check_corrupt(dir, "{\"Format\":\"m725-control-macros\",\"Version\":1,\"Macros\":[{\"Guid\":\"g\",\"MacroName\":\"\",\"Events\":[{\"Action\":\"down\",\"Button\":4,\"Delay\":\"0\",\"Type\":10}]}]}", "empty")
+        check_corrupt(dir, "{\"Format\":\"m725-control-macros\",\"Version\":1,\"Macros\":[{\"Guid\":\"g\",\"MacroName\":\"x\",\"Events\":[]}]}", "no steps")
+
+        let bad_lib = [mac("has spaces ", [m725.protocol.MacroEvent.key(0, 4, true)])]
+        let err = save_err(dir, bad_lib)
+        assert err.contains("Could not save")
+        let left = std.sys.Fs.read_text(library_path(dir)) catch { _ => "" }
+        assert !left.contains("not")
+
+        let dup = [one_step("Same"), one_step("SAME")]
+        assert lib_err(dup).contains("unique")
+        let empty_steps = [mac("ok", [])]
+        assert lib_err(empty_steps).contains("no steps")
+        let too_many: Vec<m725.protocol.Macro> = []
+        for i in 0..(MACRO_MAX_COUNT + 1) {
+            too_many.push(one_step("m${i}"))
+        }
+        assert lib_err(too_many).contains("at most 255")
+    }
+}
+
+test "export_writes_observed_mac_layout_and_import_file_round_trips" {
+    provide { std.sys.MemFs } {
+        let base = "/macrotest-export"
+        let dir = macros_dir_under(base)
+        let m = m725.protocol.Macro {
+            guid: "2026_12_27_17_22_58_250"
+            name: "macro_1"
+            events: [
+                m725.protocol.MacroEvent.key(453, 4, true),
+                m725.protocol.MacroEvent.key(0, 4, false),
+            ]
+        }
+        let path = default_export_path(dir, m.name)
+        write_export_file(path, m)?
+        let text = std.sys.Fs.read_text(path.clone()) catch { _ => "" }
+        assert text == m725.protocol.format_mac_file(m)
+        assert text.contains("\"Guid\": \"2026_12_27_17_22_58_250\"")
+        assert text.contains("\"MacroName\": \"macro_1\"")
+        assert text.contains("\"Version\": 64")
+        let parsed = m725.protocol.parse_mac_object(text.clone()) catch { _ => { assert false; m.clone() } }
+        assert parsed == m
+        let err = export_err(path.clone(), m)
+        assert err.contains("already exists")
+        assert (std.sys.Fs.read_text(path.clone()) catch { _ => "" }) == text
+
+        let lib: Vec<m725.protocol.Macro> = []
+        let (idx, imported) = import_macro_file(mut lib, path, 1_798_392_178, 250)?
+        assert idx == 0u64
+        assert imported.name == "macro_1"
+        assert imported.events == m.events
+        assert lib[0] == imported
+        let missing = std.path.join(base, "missing.mac")
+        let err = import_file_err(mut lib, missing)
+        assert err.contains("Could not read")
+
+        assert macro_export_file_stem("my macro") == "my-macro"
+        assert macro_export_file_stem("a/b:c*d") == "a-b-c-d"
+        assert macro_export_file_stem("   ") == "macro"
+        assert macro_export_file_stem("???") == "macro"
+    }
+}
+
+test "library_round_trip_keeps_wire_payload_and_summary_helpers_agree" {
+    provide { std.sys.MemFs } {
+        let base = "/macrotest-payload"
+        let dir = macros_dir_under(base)
+        let lib = [abc_macro("macro_1"), abc_macro("second")]
+        save_library(dir, lib)?
+        let loaded = match load_library(dir)? {
+            .Some(v) => v
+            .None => { assert false; lib.clone() }
+        }
+        let empty_payload: Vec<u8> = []
+        let before = m725.protocol.build_macro_payload(lib) catch { _ => { assert false; empty_payload.clone() } }
+        let after = m725.protocol.build_macro_payload(loaded) catch { _ => { assert false; empty_payload.clone() } }
+        assert before == after
+        assert total_events(loaded) == 8u64
+        assert step_count_label(loaded[0]) == "4 steps"
+        let one = mac("one", [m725.protocol.MacroEvent.mouse(0, 1, true)])
+        assert step_count_label(one) == "1 step"
+    }
+}

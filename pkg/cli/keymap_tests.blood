@@ -1,0 +1,351 @@
+namespace m725.cli
+
+// Keymap/macro planning and macro upload tests (mirrors cli_logic.rs).
+
+priv fn kt_err(r: Result<(m725.protocol.KeyMapBlock, str), CliError>) -> str {
+    match r {
+        .Err(e) => e.message()
+        .Ok(_) => ""
+    }
+}
+
+priv fn kt_ok(r: Result<(m725.protocol.KeyMapBlock, str), CliError>) -> (m725.protocol.KeyMapBlock, str) {
+    match r {
+        .Ok(v) => (v.0, v.1.clone())
+        .Err(_) => {
+            assert false
+            (fx_keymap_read(), "")
+        }
+    }
+}
+
+priv fn kt_assert_only_record_changed(old: m725.protocol.KeyMapBlock, new: m725.protocol.KeyMapBlock, record: u64) {
+    let start = record * 3
+    let diffs = diff_bytes(old.bytes, new.bytes)
+    assert diffs.len() > 0
+    for d in diffs {
+        assert d.offset >= start && d.offset < start + 3
+    }
+}
+
+test "plan_keymap_set_changes_only_record_bytes_and_gates_by_support" {
+    let old = fx_keymap_read()
+    let before = old.bytes
+    let dpi = resolve_key_action("dpi-cycle")?
+    let (new, summary) = kt_ok(try plan_keymap_set(old, 3, dpi, false))
+    assert new.bytes[9] == 0x13 && new.bytes[10] == 0x03 && new.bytes[11] == 0x00
+    assert summary == "record 3: 0x101000 Forward (confirmed) -> 0x130300 DPI Cycle (confirmed)"
+    kt_assert_only_record_changed(old, new, 3)
+    let prefix = fx_hex("100100100400100200101000100800130300A03000A03100")
+    for i in 0..24 {
+        assert old.bytes[i] == prefix[i]
+    }
+    for i in 24..126 {
+        assert old.bytes[i] == 0
+    }
+    assert old.bytes == before
+
+    let (new2, summary2) = kt_ok(try plan_keymap_set(old, 3, resolve_key_action("0x130300")?, false))
+    assert new2 == new
+    assert summary2 == summary
+
+    let (same, summary) = kt_ok(try plan_keymap_set(old, 3, resolve_key_action("forward")?, false))
+    assert same == old
+    assert summary == "record 3: already 0x101000 Forward (confirmed) (no change)"
+
+    let (fire_new, fire_summary) = kt_ok(try plan_keymap_set(old, 3, resolve_key_action("fire:50:2")?, false))
+    assert fire_new.bytes[9] == 0x14 && fire_new.bytes[10] == 0x32 && fire_new.bytes[11] == 0x02
+    kt_assert_only_record_changed(old, fire_new, 3)
+    assert fire_summary == "record 3: 0x101000 Forward (confirmed) -> 0x143202 Fire 50 ms / 2 keys (confirmed)"
+    let (fire_noop, fire_noop_summary) = kt_ok(try plan_keymap_set(fire_new, 3, resolve_key_action("fire:50:2")?, false))
+    assert fire_noop == fire_new
+    assert fire_noop_summary == "record 3: already 0x143202 Fire 50 ms / 2 keys (confirmed) (no change)"
+
+    let (kb_new, kb_summary) = kt_ok(try plan_keymap_set(old, 10, resolve_key_action("key:a")?, false))
+    assert kb_new.bytes[30] == 0x20 && kb_new.bytes[31] == 0x00 && kb_new.bytes[32] == 0x04
+    kt_assert_only_record_changed(old, kb_new, 10)
+    assert kb_summary == "record 10: empty -> 0x200004 Keyboard A (confirmed)"
+
+    let (copy_new, copy_summary) = kt_ok(try plan_keymap_set(old, 0, resolve_key_action("copy")?, false))
+    assert copy_new.bytes[0] == 0x20 && copy_new.bytes[1] == 0x10 && copy_new.bytes[2] == 0x06
+    kt_assert_only_record_changed(old, copy_new, 0)
+    assert copy_summary == "record 0: 0x100100 Left click (confirmed) -> 0x201006 Copy (confirmed)"
+
+    let e = kt_err(try plan_keymap_set(old, 3, resolve_key_action("fire:25:4")?, false))
+    assert e.contains("experimental") && e.contains("Fire 25 ms / 4 keys")
+    assert !e.contains("guessed")
+    let (cf_new, cf_summary) = kt_ok(try plan_keymap_set(old, 3, resolve_key_action("fire:25:4")?, true))
+    assert cf_new.bytes[9] == 0x14 && cf_new.bytes[10] == 0x19 && cf_new.bytes[11] == 0x04
+    kt_assert_only_record_changed(old, cf_new, 3)
+    assert cf_summary == "record 3: 0x101000 Forward (confirmed) -> 0x141904 Fire 25 ms / 4 keys (experimental)"
+
+    for (code, display) in [
+        ("ctrl+shift+key:z", "Keyboard Ctrl + Shift + Z"),
+        ("win+key:a", "Keyboard Win + A")
+    ] {
+        let action = resolve_key_action(code)?
+        let encoded = m725.protocol.encode_key_action(action.clone()) catch { _ => 0u32 }
+        let e = kt_err(try plan_keymap_set(old, 2, action.clone(), false))
+        assert e.contains("experimental") && e.contains(display)
+        assert !e.contains("guessed")
+        let (new, summary) = kt_ok(try plan_keymap_set(old, 2, action, true))
+        if code == "ctrl+shift+key:z" {
+            assert new.bytes[6] == 0x20 && new.bytes[7] == 0x03 && new.bytes[8] == 0x1D
+        } else {
+            assert new.bytes[6] == 0x20 && new.bytes[7] == 0x08 && new.bytes[8] == 0x04
+        }
+        kt_assert_only_record_changed(old, new, 2)
+        assert summary == "record 2: 0x100200 Right click (live-tested) -> 0x${hex_upper_u24(encoded)} ${display} (experimental)"
+    }
+
+    let back = resolve_key_action("back")?
+    let e = kt_err(try plan_keymap_set(old, 4, back.clone(), false))
+    assert e.contains("experimental") && e.contains("live-tested")
+    assert !e.contains("guessed")
+    let (new, summary) = kt_ok(try plan_keymap_set(old, 4, back.clone(), true))
+    assert new.code(4)? == 0x100800
+    assert summary == "record 4: already 0x100800 Back (live-tested) (no change)"
+    let (new, summary) = kt_ok(try plan_keymap_set(old, 0, back, true))
+    assert new.code(0)? == 0x100800
+    assert summary == "record 0: 0x100100 Left click (confirmed) -> 0x100800 Back (live-tested)"
+    kt_assert_only_record_changed(old, new, 0)
+
+    let left = resolve_key_action("left-click")?
+    for experimental in [false, true] {
+        let err = kt_err(try plan_keymap_set(old, 42, left.clone(), experimental))
+        assert err.contains("0..=41")
+    }
+    let invalid = m725.protocol.KeyAction.Fire { interval_ms: 0, count: 2 }
+    let invalid_err = kt_err(try plan_keymap_set(old, 0, invalid, true))
+    assert invalid_err.len() > 0
+}
+
+test "macro_code_resolution_covers_all_modes_and_rejects_bad_input" {
+    let lib = fx_macro_library()
+    for (input, reference, code) in [
+        ("macro:0:regular", m725.protocol.MacroRef { index: 0, release: .Regular }, 0x700000u32),
+        ("macro:0:stop", m725.protocol.MacroRef { index: 0, release: .ReleaseStop }, 0x700001),
+        ("macro:1:down", m725.protocol.MacroRef { index: 1, release: .PressDown }, 0x700102),
+        ("macro:0:immediate", m725.protocol.MacroRef { index: 0, release: .ReleaseImmediately }, 0x700003),
+        ("macro:1:times:3", m725.protocol.MacroRef { index: 1, release: .Repeat(3) }, 0x710103),
+        ("macro:0:times:255", m725.protocol.MacroRef { index: 0, release: .Repeat(255) }, 0x7100FF),
+        ("  macro:0:stop  ", m725.protocol.MacroRef { index: 0, release: .ReleaseStop }, 0x700001)
+    ] {
+        let parsed = resolve_macro_code(input, lib)?
+        assert parsed == reference
+        assert m725.protocol.encode_macro_ref(parsed)? == code
+    }
+    let stop_ref = resolve_macro_code("macro:1:stop", lib)?
+    assert stop_ref.index == 1
+    assert m725.protocol.encode_macro_ref(stop_ref)? == 0x700101
+    assert m725.protocol.encode_macro_ref(resolve_macro_code("macro:0:times:3", lib)?)? == 0x710003
+
+    for (input, needle) in [
+        ("regular", "not a macro code"),
+        ("", "not a macro code"),
+        ("macro:", "invalid macro code"),
+        ("macro:0", "invalid macro code"),
+        ("macro:0:regular:1", "does not take a rate"),
+        ("macro:0:times", "without a rate"),
+        ("macro:0:times:", "invalid repeat rate"),
+        ("macro:0:times:0", "invalid repeat rate 0"),
+        ("macro:0:times:256", "invalid repeat rate"),
+        ("macro:0:times:-1", "invalid repeat rate"),
+        ("macro:0:times:3:4", "invalid macro code"),
+        ("macro:256:regular", "expected 0..=255"),
+        ("macro:-1:regular", "expected 0..=255"),
+        ("macro:x:regular", "invalid macro index"),
+        ("macro:0:sideways", "invalid macro release mode"),
+        ("macro:2:regular", "valid indices 0..=1"),
+        ("macro:255:times:1", "valid indices 0..=1"),
+        ("0x700000", "not a macro code")
+    ] {
+        let err = match try resolve_macro_code(input, lib) {
+            .Err(e) => e.message()
+            .Ok(_) => ""
+        }
+        assert err.contains(needle)
+    }
+    let empty_lib: Vec<m725.protocol.Macro> = []
+    let empty = match try resolve_macro_code("macro:0:regular", empty_lib) {
+        .Err(e) => e.message()
+        .Ok(_) => ""
+    }
+    assert empty.contains("contains no macros")
+
+    assert m725.protocol.macro_ref_display(0x700000, lib) == .Some("Macro macro_1 · Regular")
+    assert m725.protocol.macro_ref_display(0x700001, lib) == .Some("Macro macro_1 · Release Stop")
+    assert m725.protocol.macro_ref_display(0x700102, lib) == .Some("Macro macro_two · Press Down")
+    assert m725.protocol.macro_ref_display(0x700003, lib) == .Some("Macro macro_1 · Release Immediately")
+    assert m725.protocol.macro_ref_display(0x710103, lib) == .Some("Macro macro_two · 3 times")
+    assert m725.protocol.macro_ref_display(0x700500, lib) == .Some("Macro #5 Regular (not in library)")
+    assert m725.protocol.macro_ref_display(0x700004, lib) == .None
+    assert m725.protocol.macro_ref_display(0x710000, lib) == .None
+    assert m725.protocol.macro_ref_display(0x120000, lib) == .None
+    assert m725.protocol.macro_ref_resolves(0x700001, lib)
+    assert !m725.protocol.macro_ref_resolves(0x700200, lib)
+    assert !m725.protocol.macro_ref_resolves(0x700004, lib)
+    assert !m725.protocol.macro_ref_resolves(0x120000, lib)
+}
+
+test "plan_keymap_set_macro_changes_only_three_bytes_and_gates_experimental" {
+    let lib = fx_macro_library()
+    let old = fx_keymap_read()
+    let reference = resolve_macro_code("macro:1:stop", lib)?
+    let (new, summary) = kt_ok(try plan_keymap_set_macro(old, 4, reference, lib, false))
+    assert new.code(4)? == 0x700101
+    for record in 0..m725.protocol.KEYMAP_RECORDS {
+        if record != 4 {
+            assert new.code(record)? == old.code(record)?
+        }
+    }
+    assert new.bytes[12] == 0x70 && new.bytes[13] == 0x01 && new.bytes[14] == 0x01
+    assert summary.starts_with("record 4: ")
+    assert summary.contains("Macro macro_two · Release Stop")
+
+    let (again, summary) = kt_ok(try plan_keymap_set_macro(new, 4, reference, lib, false))
+    assert again == new
+    assert summary.contains("already")
+    assert summary.contains("(no change)")
+
+    let regular = resolve_macro_code("macro:1:regular", lib)?
+    let (regular_block, summary) = kt_ok(try plan_keymap_set_macro(new, 4, regular, lib, false))
+    assert regular_block.code(4)? == 0x700100
+    assert summary.contains("Macro macro_two · Release Stop -> 0x700100 Macro macro_two · Regular")
+    let repeat = resolve_macro_code("macro:1:times:3", lib)?
+    let (repeat_block, _ignored) = kt_ok(try plan_keymap_set_macro(regular_block, 4, repeat, lib, false))
+    assert repeat_block.bytes[12] == 0x71 && repeat_block.bytes[13] == 0x01 && repeat_block.bytes[14] == 0x03
+
+    let missing = m725.protocol.MacroRef { index: 2, release: .Regular }
+    assert kt_err(try plan_keymap_set_macro(old, 4, missing, lib, false)).contains("not in the macro file")
+    assert kt_err(try plan_keymap_set_macro(old, 42, reference, lib, false)).contains("record must be 0..=41")
+    let zero = m725.protocol.MacroRef { index: 0, release: .Repeat(0) }
+    assert kt_err(try plan_keymap_set_macro(old, 4, zero, lib, false)).contains("1..=255")
+
+    let ex_ev1: Vec<m725.protocol.MacroEvent> = [
+        m725.protocol.MacroEvent.key(453, 0x04, true),
+        m725.protocol.MacroEvent.key(0, 0x04, false),
+        m725.protocol.MacroEvent.key(5, 0x07, true)
+    ]
+    let ex_ev2: Vec<m725.protocol.MacroEvent> = [
+        m725.protocol.MacroEvent.key(125, 0x05, true),
+        m725.protocol.MacroEvent.key(1031, 0x05, false),
+        m725.protocol.MacroEvent.key(140, 0x06, true),
+        m725.protocol.MacroEvent.key(0, 0x06, false)
+    ]
+    let ex_lib: Vec<m725.protocol.Macro> = [
+        m725.protocol.Macro { guid: "g1", name: "macro_1", events: ex_ev1 },
+        m725.protocol.Macro { guid: "g2", name: "macro_two", events: ex_ev2 }
+    ]
+    assert !macro_write_allowed(ex_lib, false)
+    assert macro_write_allowed(ex_lib, true)
+    let err = kt_err(try plan_keymap_set_macro(old, 4, reference, ex_lib, false))
+    assert err.contains("--experimental")
+    match try plan_keymap_set_macro(old, 4, reference, ex_lib, true) {
+        .Ok(_) => {}
+        .Err(_) => assert false
+    }
+
+    let mouse_events: Vec<m725.protocol.MacroEvent> = [
+        m725.protocol.MacroEvent.mouse(109, 1, true),
+        m725.protocol.MacroEvent.mouse(0, 3, false)
+    ]
+    let mouse_lib: Vec<m725.protocol.Macro> = [
+        m725.protocol.Macro { guid: "g", name: "clicks", events: mouse_events }
+    ]
+    assert !macro_write_allowed(mouse_lib, false)
+    let mouse_events2: Vec<m725.protocol.MacroEvent> = [
+        m725.protocol.MacroEvent.mouse(109, 1, true),
+        m725.protocol.MacroEvent.mouse(0, 2, false)
+    ]
+    let mouse_lib2: Vec<m725.protocol.Macro> = [
+        m725.protocol.Macro { guid: "g", name: "clicks", events: mouse_events2 }
+    ]
+    assert macro_write_allowed(mouse_lib2, false)
+}
+
+test "macro_upload_summary_and_packets_follow_link_mode" {
+    let lib = fx_macro_library()
+    let payload = m725.protocol.build_macro_payload(lib)?
+    assert payload.len() == 52
+    let chunks = m725.protocol.write_macro_chunks_for(payload, .Receiver)?
+    assert chunks.len() == 3
+    let text = format_macro_upload(lib, payload, chunks, .Receiver)
+    assert text.contains("macro list: 2 macro(s), 6 event(s), 52 bytes (safety limit 512 bytes)")
+    assert text.contains("macro 0 \"macro_1\" (2 step(s)):")
+    assert text.contains("1. A down 453 ms")
+    assert text.contains("2. A up 0 ms")
+    assert text.contains("macro 1 \"macro_two\" (4 step(s)):")
+    assert text.contains("2. B up 1031 ms")
+    assert text.contains("3. C down 140 ms")
+    assert !text.contains("[experimental]")
+    assert text.contains("payload hex (52 bytes): aa5534000200")
+    assert text.contains("24-byte op15 chunks, 2.4 GHz receiver")
+    assert text.contains("packet 0: opcode=0x15 len=24 offset=0")
+    assert text.contains("packet 1: opcode=0x15 len=24 offset=24")
+    assert text.contains("packet 2: opcode=0x15 len=4 offset=48")
+    let payload_hex = hex_lower(payload)
+    assert text.contains(payload_hex)
+    let expected_prefix = "aa5534000200"
+    for i in 0..10 {
+        expected_prefix.push("00")
+    }
+    expected_prefix.push("14002000")
+    assert payload_hex.starts_with(expected_prefix)
+
+    let wired52 = m725.protocol.write_macro_chunks_for(payload, .Wired)?
+    assert wired52.len() == 1
+    assert wired52[0][3] == 0x15 && wired52[0][4] == 52 && wired52[0][5] == 0 && wired52[0][6] == 0
+    let big = lib.clone()
+    let extra_events: Vec<m725.protocol.MacroEvent> = [m725.protocol.MacroEvent.key(0, 0x04, true)]
+    big.push(m725.protocol.Macro { guid: "g", name: "extra", events: extra_events })
+    let big_payload = m725.protocol.build_macro_payload(big)?
+    assert big_payload.len() == 62
+    match try m725.protocol.write_macro_chunks_for(big_payload, .Wired) {
+        .Ok(_) => assert false
+        .Err(e) => {
+            match e {
+                .WiredTooLong { len, max } => {
+                    assert len == 62
+                    assert max == 56
+                }
+                _ => assert false
+            }
+            assert e.message().contains("only a single op15 packet of at most 56 bytes was captured")
+        }
+    }
+
+    let first_events: Vec<m725.protocol.MacroEvent> = [
+        m725.protocol.MacroEvent.key(453, 0x04, true),
+        m725.protocol.MacroEvent.key(0, 0x04, false)
+    ]
+    let one_lib: Vec<m725.protocol.Macro> = [
+        m725.protocol.Macro { guid: "g1", name: "macro_1", events: first_events }
+    ]
+    let one = m725.protocol.build_macro_payload(one_lib)?
+    assert one.len() == 30
+    let wired = m725.protocol.write_macro_chunks_for(one, .Wired)?
+    assert wired.len() == 1
+    let text = format_macro_upload(one_lib, one, wired, .Wired)
+    assert text.contains("single op15 packet, wired (max 56 bytes)")
+    assert text.contains("packet 0: opcode=0x15 len=30 offset=0")
+    assert text.contains("\n04 C7 02 15 1E 00 00 00 AA 55 1E 00 01 00 00 00\n")
+    assert text.contains("\n00 00 00 00 00 00 00 00 12 00 02 00 00 00 C5 01\n")
+    assert text.contains("\n8A 04 00 00 0A 04 00 00 00 00 00 00 00 00 00 00\n")
+
+    let ex_events: Vec<m725.protocol.MacroEvent> = [
+        m725.protocol.MacroEvent.key(12, 0x07, true),
+        m725.protocol.MacroEvent.mouse(3, 1, false)
+    ]
+    let ex: Vec<m725.protocol.Macro> = [
+        m725.protocol.Macro { guid: "g", name: "typed", events: ex_events }
+    ]
+    let ex_payload = m725.protocol.build_macro_payload(ex)?
+    let ex_chunks = m725.protocol.write_macro_chunks_for(ex_payload, .Wired)?
+    let text = format_macro_upload(ex, ex_payload, ex_chunks, .Wired)
+    assert text.contains("1. D down 12 ms [experimental]")
+    assert text.contains("2. Mouse Left up 3 ms")
+    assert !macro_write_allowed(ex, false)
+    assert macro_write_allowed(ex, true)
+    assert macro_write_allowed(lib, false)
+}

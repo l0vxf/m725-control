@@ -1,0 +1,738 @@
+namespace m725.device
+
+// OS/HID layer: Win32 HID enumeration and selection.
+//
+// Configuration and battery operations can open either the wired collection
+// (VID 0x320F, PID 0x226E, usage page 0xFF1C, usage 0x0092, fallback:
+// interface number 1 when usage data is unreported) or the 2.4 GHz receiver
+// collection (PID 0x226F, same usage). open_config applies a LinkPreference:
+// Auto prefers the wired collection when both are present, otherwise uses the
+// receiver.
+
+/// Plain-data view of an enumerated HID device, for selection logic and tests.
+@derive(Copy, Eq, Show)
+pub struct DeviceCandidate {
+    pub vendor_id: u16
+    pub product_id: u16
+    pub interface_number: i32
+    pub usage_page: u16
+    pub usage: u16
+}
+
+priv fn choose_config_index_for_pid(candidates: [DeviceCandidate], pid: u16) -> Option<u64> {
+    let exact: Option<u64> = .None
+    let fallback: Option<u64> = .None
+    for i in 0..candidates.len() {
+        let c = candidates[i]
+        if c.vendor_id == m725.protocol.VID && c.product_id == pid && c.usage_page == m725.protocol.USAGE_PAGE && c.usage == m725.protocol.USAGE {
+            if exact is .None {
+                exact = .Some(i)
+            }
+        }
+        if c.vendor_id == m725.protocol.VID && c.product_id == pid && c.usage_page == 0u16 && c.interface_number == 1i32 {
+            if fallback is .None {
+                fallback = .Some(i)
+            }
+        }
+    }
+    match exact {
+        .Some(i) => .Some(i)
+        .None => fallback
+    }
+}
+
+/// Pick the wired configuration collection from enumerated candidates.
+///
+/// 1. Prefer an exact match: VID, PID 0x226E, usage page 0xFF1C,
+///    usage 0x0092 (the captured MI_01 / Col02 collection).
+/// 2. Otherwise fall back to VID, PID 0x226E, interface 1, but only when
+///    the usage page is unreported (0), so other known interfaces are not
+///    picked.
+/// 3. Never pick the dongle PID 0x226F or another vendor.
+pub fn choose_config_index(candidates: [DeviceCandidate]) -> Option<u64> {
+    choose_config_index_for_pid(candidates, m725.protocol.PID_WIRED)
+}
+
+/// Pick the receiver configuration collection: VID, PID 0x226F, usage page
+/// 0xFF1C, usage 0x0092 (captured live on MI_01 / Col02), with the same
+/// interface-1 fallback only when usage is unreported. Never picks wired PID.
+pub fn choose_receiver_index(candidates: [DeviceCandidate]) -> Option<u64> {
+    choose_config_index_for_pid(candidates, m725.protocol.PID_RECEIVER)
+}
+
+/// Device enumeration error.
+@derive(Eq, Show)
+pub enum DeviceError {
+    /// HID could not be initialised or enumerate devices.
+    HidInit(str)
+    /// The requested configuration collection is not present.
+    NotFound { link: str, pid: u16 }
+    /// Neither the wired nor the receiver configuration collection is present.
+    NoBatteryLink
+    /// The collection was found but could not be opened.
+    Open { path: str, message: str }
+}
+
+priv fn hex4(v: u16) -> str {
+    let digits = "0123456789ABCDEF"
+    let b0 = ((v >> 12) & 0xF).to_u64()
+    let b1 = ((v >> 8) & 0xF).to_u64()
+    let b2 = ((v >> 4) & 0xF).to_u64()
+    let b3 = (v & 0xF).to_u64()
+    "${digits[b0..b0 + 1u64]}${digits[b1..b1 + 1u64]}${digits[b2..b2 + 1u64]}${digits[b3..b3 + 1u64]}"
+}
+
+pub fn DeviceError.message(e: DeviceError) -> str {
+    match e {
+        .HidInit(msg) => "HID initialisation failed: ${msg}"
+        .NotFound { link, pid } => "no ${link} Redragon M725-LIT config collection found (VID 0x320F, PID 0x${hex4(pid)}, usage page 0xFF1C, usage 0x0092); check the device is plugged in and close the original app if it is holding the device"
+        .NoBatteryLink => "no Redragon M725-LIT config collection found: plug in the 2.4 GHz receiver (PID 0x226F) or the USB cable (PID 0x226E), and close the original app if it is holding the device"
+        .Open { path, message } => "could not open HID device ${path}: ${message}"
+    }
+}
+
+/// Summary of one enumerated Redragon HID device (`list` command).
+@derive(Eq, Show)
+pub struct DeviceSummary {
+    pub path: str
+    pub vendor_id: u16
+    pub product_id: u16
+    pub interface_number: i32
+    pub usage_page: u16
+    pub usage: u16
+    pub product: Option<str>
+    pub manufacturer: Option<str>
+    /// True only for the wired configuration collection.
+    pub is_wired_config: bool
+    /// True only for the receiver configuration collection (configuration and
+    /// battery traffic).
+    pub is_receiver_config: bool
+}
+
+/// Link preference for configuration and battery commands.
+@derive(Copy, Eq, Show)
+pub enum LinkPreference {
+    /// Wired when its config collection is present, otherwise receiver.
+    Auto
+    /// Wired PID 0x226E only.
+    Wired
+    /// 2.4 GHz receiver PID 0x226F only.
+    Receiver
+}
+
+/// Choose which config collection index to open for preference.
+///
+/// Auto prefers wired when both are present. Explicit Wired/Receiver never
+/// fall back to the other link and return DeviceError.NotFound when that link
+/// is absent.
+pub fn select_config_link(
+    preference: LinkPreference,
+    wired: Option<u64>,
+    receiver: Option<u64>,
+) -> Result<(u64, LinkKind), DeviceError> {
+    match preference {
+        .Auto => match (wired, receiver) {
+            (.Some(i), _) => .Ok((i, .Wired))
+            (.None, .Some(i)) => .Ok((i, .Receiver))
+            (.None, .None) => .Err(.NoBatteryLink)
+        }
+        .Wired => match wired {
+            .Some(i) => .Ok((i, .Wired))
+            .None => .Err(.NotFound { link: "wired", pid: m725.protocol.PID_WIRED })
+        }
+        .Receiver => match receiver {
+            .Some(i) => .Ok((i, .Receiver))
+            .None => .Err(.NotFound { link: "2.4 GHz receiver", pid: m725.protocol.PID_RECEIVER })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Win32 HID backend (pure Blood FFI to hid.dll / setupapi.dll / kernel32.dll)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+@repr(C) priv struct Guid {
+    data1: u32
+    data2: u16
+    data3: u16
+    data4: [u8; 8]
+}
+
+@derive(Copy)
+@repr(C) priv struct SpDeviceInterfaceData {
+    cb_size: u32
+    interface_class_guid: Guid
+    flags: u32
+    reserved: u64
+}
+
+@derive(Copy)
+@repr(C) priv struct HidAttributes {
+    size: u32
+    vendor_id: u16
+    product_id: u16
+    version_number: u16
+}
+
+@derive(Copy)
+@repr(C) priv struct HidpCaps {
+    words: [u16; 32]
+}
+
+@derive(Copy)
+@repr(C) priv struct PtrCell {
+    value: u64
+}
+
+pub shareable extern service HidSetup {
+    fn hid_get_hid_guid(mut guid: Guid) = "HidD_GetHidGuid"
+    fn setup_di_get_class_devs_w(
+        class_guid: Guid,
+        @ptr enumerator: Option<[u16]>,
+        @ptr hwnd_parent: Option<[u8]>,
+        flags: u32,
+    ) -> u64 = "SetupDiGetClassDevsW"
+    fn setup_di_enum_device_interfaces(
+        device_info_set: u64,
+        @ptr device_info_data: Option<[u8]>,
+        interface_class_guid: Guid,
+        member_index: u32,
+        mut device_interface_data: SpDeviceInterfaceData,
+    ) -> i32 = "SetupDiEnumDeviceInterfaces"
+    fn setup_di_get_device_interface_detail_w(
+        device_info_set: u64,
+        device_interface_data: SpDeviceInterfaceData,
+        @ptr mut device_interface_detail_data: [u8],
+        detail_data_size: u32,
+        mut required_size: u32,
+        @ptr device_info_data: Option<[u8]>,
+    ) -> i32 = "SetupDiGetDeviceInterfaceDetailW"
+    fn setup_di_destroy_device_info_list(device_info_set: u64) -> i32 = "SetupDiDestroyDeviceInfoList"
+    fn hid_get_attributes(handle: u64, mut attributes: HidAttributes) -> u8 = "HidD_GetAttributes"
+    fn hid_get_preparsed_data(handle: u64, mut cell: PtrCell) -> u8 = "HidD_GetPreparsedData"
+    fn hid_p_get_caps(preparsed: u64, mut caps: HidpCaps) -> i32 = "HidP_GetCaps"
+    fn hid_p_free_preparsed_data(preparsed: u64) -> u8 = "HidP_FreePreparsedData"
+    fn hid_get_product_string(handle: u64, @ptr mut buf: [u16], buf_len: u32) -> u8 = "HidD_GetProductString"
+    fn hid_get_manufacturer_string(handle: u64, @ptr mut buf: [u16], buf_len: u32) -> u8 = "HidD_GetManufacturerString"
+    fn create_file_w(
+        @ptr file_name: [u16],
+        desired_access: u32,
+        share_mode: u32,
+        @ptr security_attributes: Option<[u8]>,
+        creation_disposition: u32,
+        flags_and_attributes: u32,
+        template_file: u64,
+    ) -> u64 = "CreateFileW"
+    fn read_file(
+        handle: u64,
+        @ptr mut buffer: [u8],
+        bytes_to_read: u32,
+        @ptr bytes_read: Option<[u32]>,
+        @ptr mut overlapped: [u8],
+    ) -> i32 = "ReadFile"
+    fn write_file(
+        handle: u64,
+        @ptr buffer: [u8],
+        bytes_to_write: u32,
+        @ptr bytes_written: Option<[u32]>,
+        @ptr mut overlapped: [u8],
+    ) -> i32 = "WriteFile"
+    fn create_event_w(
+        @ptr attributes: Option<[u8]>,
+        manual_reset: i32,
+        initial_state: i32,
+        @ptr name: Option<[u16]>,
+    ) -> u64 = "CreateEventW"
+    fn wait_for_single_object(handle: u64, milliseconds: u32) -> u32 = "WaitForSingleObject"
+    fn get_overlapped_result(
+        handle: u64,
+        @ptr mut overlapped: [u8],
+        mut bytes_transferred: u32,
+        wait: i32,
+    ) -> i32 = "GetOverlappedResult"
+    fn cancel_io_ex(handle: u64, @ptr overlapped: [u8]) -> i32 = "CancelIoEx"
+    fn close_handle(handle: u64) -> i32 = "CloseHandle"
+    fn get_last_error() -> u32 = "GetLastError"
+}
+
+priv const INVALID_HANDLE_VALUE: u64 = 0xFFFFFFFFFFFFFFFFu64
+priv const ERROR_IO_PENDING: u32 = 997u32
+priv const WAIT_OBJECT_0: u32 = 0u32
+priv const WAIT_TIMEOUT: u32 = 258u32
+priv const GENERIC_READ: u32 = 0x80000000u32
+priv const GENERIC_WRITE: u32 = 0x40000000u32
+priv const FILE_SHARE_READ: u32 = 1u32
+priv const FILE_SHARE_WRITE: u32 = 2u32
+priv const OPEN_EXISTING: u32 = 3u32
+priv const FILE_FLAG_OVERLAPPED: u32 = 0x40000000u32
+priv const DIGCF_PRESENT: u32 = 2u32
+priv const DIGCF_DEVICEINTERFACE: u32 = 16u32
+priv const INFINITE_MS: u32 = 0xFFFFFFFFu32
+priv const HIDP_STATUS_SUCCESS: i32 = 0x00110000i32
+
+priv fn guid_zero() -> Guid {
+    Guid { data1: 0u32, data2: 0u16, data3: 0u16, data4: [0u8; 8] }
+}
+
+priv fn iface_zero() -> SpDeviceInterfaceData {
+    SpDeviceInterfaceData { cb_size: 32u32, interface_class_guid: guid_zero(), flags: 0u32, reserved: 0u64 }
+}
+
+priv fn attrs_zero() -> HidAttributes {
+    HidAttributes { size: 12u32, vendor_id: 0u16, product_id: 0u16, version_number: 0u16 }
+}
+
+priv fn caps_zero() -> HidpCaps {
+    HidpCaps { words: [0u16; 32] }
+}
+
+priv fn ptr_cell_zero() -> PtrCell {
+    PtrCell { value: 0u64 }
+}
+
+priv fn wide_nul(s: str) -> Vec<u16> {
+    let units = std.utf16.utf8_to_utf16(s)
+    units.push(0u16)
+    units
+}
+
+priv fn os_error_text(op: str, code: u32) -> str {
+    "${op} failed (Windows error ${code})"
+}
+
+priv fn os_last_error() -> u32 needs { HidSetup } {
+    HidSetup.get_last_error()
+}
+
+priv fn close_handle_quiet(handle: u64) needs { HidSetup } {
+    let _ = HidSetup.close_handle(handle)
+    ()
+}
+
+priv fn create_file_wide(name: [u16], access: u32) -> u64 needs { HidSetup } {
+    HidSetup.create_file_w(
+        name,
+        access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        Option<[u8]>.None,
+        OPEN_EXISTING,
+        FILE_FLAG_OVERLAPPED,
+        0u64,
+    )
+}
+
+priv fn open_path_handle(path: str, access: u32) -> u64 needs { HidSetup } {
+    let wide = wide_nul(path)
+    create_file_wide(wide.view_of(), access)
+}
+
+priv fn open_query_handle(path: str) -> u64 needs { HidSetup } {
+    let first = open_path_handle(path, GENERIC_READ | GENERIC_WRITE)
+    if first != INVALID_HANDLE_VALUE {
+        return first
+    }
+    open_path_handle(path, 0u32)
+}
+
+priv fn set_overlapped_event(mut ov: [u8; 32], event: u64) {
+    for i in 0..8u64 {
+        let shift = i * 8u64
+        ov[24u64 + i] = ((event >> shift) & 0xFFu64).to_u8()
+    }
+}
+
+priv fn hid_write_overlapped(handle: u64, report: [u8; 64]) -> () needs { HidSetup } fails { TransportError } {
+    let event = HidSetup.create_event_w(Option<[u8]>.None, 0i32, 0i32, Option<[u16]>.None)
+    if event == 0u64 {
+        fail .Io(os_error_text("CreateEventW", os_last_error()))
+    }
+    defer close_handle_quiet(event)
+    let ov = [0u8; 32]
+    set_overlapped_event(mut ov, event)
+    let ok = HidSetup.write_file(handle, report, 64u32, Option<[u32]>.None, mut ov)
+    if ok == 0i32 {
+        let err = os_last_error()
+        if err != ERROR_IO_PENDING {
+            fail .Io(os_error_text("WriteFile", err))
+        }
+        let wait = HidSetup.wait_for_single_object(event, INFINITE_MS)
+        if wait != WAIT_OBJECT_0 {
+            fail .Io("WriteFile wait failed")
+        }
+    }
+    let transferred: u32 = 0u32
+    let done = HidSetup.get_overlapped_result(handle, mut ov, mut transferred, 1i32)
+    if done == 0i32 {
+        fail .Io(os_error_text("GetOverlappedResult", os_last_error()))
+    }
+    ()
+}
+
+priv fn hid_read_overlapped(handle: u64, timeout_ms: i32) -> [u8; 64] needs { HidSetup } fails { TransportError } {
+    let event = HidSetup.create_event_w(Option<[u8]>.None, 0i32, 0i32, Option<[u16]>.None)
+    if event == 0u64 {
+        fail .Io(os_error_text("CreateEventW", os_last_error()))
+    }
+    defer close_handle_quiet(event)
+    let ov = [0u8; 32]
+    set_overlapped_event(mut ov, event)
+    let buf = [0u8; 64]
+    let ok = HidSetup.read_file(handle, mut buf, 64u32, Option<[u32]>.None, mut ov)
+    if ok == 0i32 {
+        let err = os_last_error()
+        if err != ERROR_IO_PENDING {
+            fail .Io(os_error_text("ReadFile", err))
+        }
+        let timeout_u32: u32 = if timeout_ms < 0i32 { INFINITE_MS } else { timeout_ms.to_u32() }
+        let wait = HidSetup.wait_for_single_object(event, timeout_u32)
+        if wait == WAIT_TIMEOUT {
+            let _ = HidSetup.cancel_io_ex(handle, ov)
+            let canceled: u32 = 0u32
+            let _ = HidSetup.get_overlapped_result(handle, mut ov, mut canceled, 1i32)
+            fail .Timeout
+        }
+        if wait != WAIT_OBJECT_0 {
+            fail .Io("ReadFile wait failed")
+        }
+    }
+    let n: u32 = 0u32
+    let done = HidSetup.get_overlapped_result(handle, mut ov, mut n, 1i32)
+    if done == 0i32 {
+        fail .Io(os_error_text("GetOverlappedResult", os_last_error()))
+    }
+    if n == 0u32 {
+        fail .Timeout
+    }
+    if n != 64u32 {
+        fail .Io("short HID input report: ${n} of 64 bytes")
+    }
+    buf
+}
+
+/// Transport backed by a real HID device handle.
+pub struct HidTransport {
+    handle: u64
+    path: str
+}
+
+/// HID path of the opened collection.
+pub fn HidTransport.path(t: HidTransport) -> view str from { t } {
+    t.path
+}
+
+impl IntoTransportState for HidTransport {
+    fn into_state(move t: HidTransport) -> TransportState {
+        .Hid { handle: t.handle, path: t.path }
+    }
+}
+
+/// Production transport layer: Win32 overlapped HID I/O.
+pub layer HidIo: Transport needs { HidSetup } {
+    fn write_report(mut state: TransportState, report: [u8; 64]) -> () fails { TransportError } {
+        match state {
+            .Hid { handle, .. } => hid_write_overlapped(handle, report)?
+            .Scripted(_) => fail .Io("HID transport layer received a scripted link")
+        }
+    }
+    fn read_report(mut state: TransportState, timeout_ms: i32) -> [u8; 64] fails { TransportError } {
+        match state {
+            .Hid { handle, .. } => hid_read_overlapped(handle, timeout_ms)?
+            .Scripted(_) => fail .Io("HID transport layer received a scripted link")
+        }
+    }
+    fn close(mut state: TransportState) -> () {
+        match state {
+            .Hid { handle, .. } => {
+                if handle != INVALID_HANDLE_VALUE && handle != 0u64 {
+                    close_handle_quiet(handle)
+                }
+                ()
+            }
+            .Scripted(_) => ()
+        }
+    }
+}
+
+priv struct DeviceEntry {
+    path: str
+    vendor_id: u16
+    product_id: u16
+    interface_number: i32
+    usage_page: u16
+    usage: u16
+    product: Option<str>
+    manufacturer: Option<str>
+}
+
+priv fn parse_hex_digit(c: u8) -> i32 {
+    if c >= 48u8 && c <= 57u8 {
+        (c - 48u8).to_i32()
+    } else if c >= 97u8 && c <= 102u8 {
+        (c - 87u8).to_i32()
+    } else if c >= 65u8 && c <= 70u8 {
+        (c - 55u8).to_i32()
+    } else {
+        -1i32
+    }
+}
+
+// Parse the `mi_XX` interface number from a HID interface path; -1 when absent.
+priv fn interface_number_from_path(path: str) -> i32 {
+    let found = -1i32
+    let bytes = std.bytes.of_str(path)
+    let n = bytes.len()
+    let i: u64 = 0u64
+    while i + 4u64 < n {
+        let c0 = bytes[i]
+        let c1 = bytes[i + 1u64]
+        let c2 = bytes[i + 2u64]
+        let c3 = bytes[i + 3u64]
+        let c4 = bytes[i + 4u64]
+        let lower0 = if c0 >= 65u8 && c0 <= 90u8 { c0 + 32u8 } else { c0 }
+        let lower1 = if c1 >= 65u8 && c1 <= 90u8 { c1 + 32u8 } else { c1 }
+        if lower0 == 109u8 && lower1 == 105u8 && c2 == 95u8 {
+            let h0 = parse_hex_digit(c3)
+            let h1 = parse_hex_digit(c4)
+            if h0 >= 0i32 && h1 >= 0i32 {
+                if found < 0i32 {
+                    found = h0 * 16i32 + h1
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+priv fn wide_buffer_to_option(buf: [u16; 128]) -> Option<str> {
+    let units: Vec<u16> = []
+    let i: u64 = 0u64
+    while i < 128u64 {
+        let u = buf[i]
+        if u == 0u16 {
+            break
+        }
+        units.push(u)
+        i = i + 1u64
+    }
+    if units.len() == 0u64 {
+        .None
+    } else {
+        .Some(std.utf16.utf16_to_utf8_lossy(units))
+    }
+}
+
+priv fn query_device_for_enumeration(path: str) -> Option<DeviceEntry> needs { HidSetup } {
+    let handle = open_query_handle(path)
+    if handle == INVALID_HANDLE_VALUE {
+        return .None
+    }
+    defer close_handle_quiet(handle)
+
+    let attrs = attrs_zero()
+    let got_attrs = HidSetup.hid_get_attributes(handle, mut attrs)
+    if got_attrs == 0u8 {
+        return .None
+    }
+
+    let caps = caps_zero()
+    let cell = ptr_cell_zero()
+    let got_preparsed = HidSetup.hid_get_preparsed_data(handle, mut cell)
+    if got_preparsed != 0u8 && cell.value != 0u64 {
+        let status = HidSetup.hid_p_get_caps(cell.value, mut caps)
+        let _ = status
+        let _ = HidSetup.hid_p_free_preparsed_data(cell.value)
+    }
+    let usage_page = caps.words[1]
+    let usage = caps.words[0]
+
+    let pbuf = [0u16; 128]
+    let got_product = HidSetup.hid_get_product_string(handle, mut pbuf, 256u32)
+    let product = if got_product != 0u8 { wide_buffer_to_option(pbuf) } else { Option<str>.None }
+
+    let mbuf = [0u16; 128]
+    let got_manufacturer = HidSetup.hid_get_manufacturer_string(handle, mut mbuf, 256u32)
+    let manufacturer = if got_manufacturer != 0u8 { wide_buffer_to_option(mbuf) } else { Option<str>.None }
+
+    .Some(DeviceEntry {
+        path: path.clone(),
+        vendor_id: attrs.vendor_id,
+        product_id: attrs.product_id,
+        interface_number: interface_number_from_path(path),
+        usage_page,
+        usage,
+        product,
+        manufacturer,
+    })
+}
+
+priv fn enumerate_devices() -> Result<Vec<DeviceEntry>, DeviceError> needs { HidSetup } {
+    let hid_guid = guid_zero()
+    HidSetup.hid_get_hid_guid(mut hid_guid)
+
+    let hdev = HidSetup.setup_di_get_class_devs_w(
+        hid_guid,
+        Option<[u16]>.None,
+        Option<[u8]>.None,
+        DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+    )
+    if hdev == INVALID_HANDLE_VALUE || hdev == 0u64 {
+        return .Err(.HidInit(os_error_text("SetupDiGetClassDevsW", os_last_error())))
+    }
+    defer destroy_device_info_list(hdev)
+
+    let entries: Vec<DeviceEntry> = []
+    let member_index: u32 = 0u32
+    loop {
+        let iface = iface_zero()
+        let ok = HidSetup.setup_di_enum_device_interfaces(
+            hdev,
+            Option<[u8]>.None,
+            hid_guid,
+            member_index,
+            mut iface,
+        )
+        if ok == 0i32 {
+            break
+        }
+        member_index = member_index + 1u32
+
+        let raw = [0u8; 4096]
+        // SP_DEVICE_INTERFACE_DETAIL_DATA_W: cbSize is 8 on x64; DevicePath
+        // (UTF-16) starts at offset 4.
+        raw[0] = 8u8
+        let required: u32 = 0u32
+        let detail_ok = HidSetup.setup_di_get_device_interface_detail_w(
+            hdev,
+            iface,
+            mut raw,
+            4096u32,
+            mut required,
+            Option<[u8]>.None,
+        )
+        if detail_ok == 0i32 || required == 0u32 {
+            continue
+        }
+        let units: Vec<u16> = []
+        let off: u64 = 4u64
+        while off + 1u64 < 4096u64 {
+            let u = (raw[off].to_u16()) | (raw[off + 1u64].to_u16() << 8)
+            if u == 0u16 {
+                break
+            }
+            units.push(u)
+            off = off + 2u64
+        }
+        let path = std.utf16.utf16_to_utf8_lossy(units)
+        match query_device_for_enumeration(path) {
+            .Some(entry) => entries.push(entry)
+            .None => {}
+        }
+    }
+    .Ok(entries)
+}
+
+priv fn destroy_device_info_list(hdev: u64) needs { HidSetup } {
+    let _ = HidSetup.setup_di_destroy_device_info_list(hdev)
+    ()
+}
+
+/// Enumerate all HID devices from Redragon's vendor ID (read-only; opens
+/// nothing permanent). Includes the dongle and non-config interfaces so
+/// `list` can show what is attached.
+pub fn list_devices() -> Result<Vec<DeviceSummary>, DeviceError> needs { HidSetup } {
+    let entries = match enumerate_devices() {
+        .Ok(entries) => entries
+        .Err(e) => return .Err(e)
+    }
+    let out: Vec<DeviceSummary> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.vendor_id != m725.protocol.VID {
+            continue
+        }
+        let is_config = e.usage_page == m725.protocol.USAGE_PAGE && e.usage == m725.protocol.USAGE
+        out.push(DeviceSummary {
+            path: e.path.clone(),
+            vendor_id: e.vendor_id,
+            product_id: e.product_id,
+            interface_number: e.interface_number,
+            usage_page: e.usage_page,
+            usage: e.usage,
+            product: e.product.clone(),
+            manufacturer: e.manufacturer.clone(),
+            is_wired_config: is_config && e.product_id == m725.protocol.PID_WIRED,
+            is_receiver_config: is_config && e.product_id == m725.protocol.PID_RECEIVER,
+        })
+    }
+    .Ok(out)
+}
+
+priv fn open_entry(entry: DeviceEntry) -> Result<HidTransport, DeviceError> needs { HidSetup } {
+    let handle = open_path_handle(entry.path, GENERIC_READ | GENERIC_WRITE)
+    if handle == INVALID_HANDLE_VALUE {
+        let err = os_last_error()
+        return .Err(.Open {
+            path: entry.path.clone(),
+            message: os_error_text("CreateFileW", err),
+        })
+    }
+    .Ok(HidTransport { handle, path: entry.path.clone() })
+}
+
+/// Open the configuration collection selected by preference.
+///
+/// Read-only until a write recipe is invoked on the returned transport. The
+/// returned LinkKind tells the caller which transfer mode, timeout, and wake
+/// handshake the session needs.
+pub fn open_config(preference: LinkPreference) -> Result<(HidTransport, LinkKind), DeviceError> needs { HidSetup } {
+    let entries = match enumerate_devices() {
+        .Ok(entries) => entries
+        .Err(e) => return .Err(e)
+    }
+    let candidates: Vec<DeviceCandidate> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        candidates.push(DeviceCandidate {
+            vendor_id: e.vendor_id,
+            product_id: e.product_id,
+            interface_number: e.interface_number,
+            usage_page: e.usage_page,
+            usage: e.usage,
+        })
+    }
+    let wired = choose_config_index(candidates)
+    let receiver = choose_receiver_index(candidates)
+    let selected = match select_config_link(preference, wired, receiver) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    let (idx, kind) = selected
+    if idx >= entries.len() {
+        return .Err(.NoBatteryLink)
+    }
+    let entry = entries[idx]
+    match open_entry(entry) {
+        .Ok(transport) => .Ok((transport, kind))
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Open the wired configuration collection only. Kept for wired-only callers;
+/// new code should use open_config.
+pub fn open_configured() -> Result<HidTransport, DeviceError> needs { HidSetup } {
+    match open_config(.Wired) {
+        .Ok((transport, _kind)) => .Ok(transport)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Open the configuration collection used for a battery read.
+///
+/// Auto prefers the wired collection when both are present, otherwise uses
+/// the receiver. The returned LinkKind tells the caller whether the captured
+/// receiver opAA handshake must precede the op1A poll.
+pub fn open_battery(preference: LinkPreference) -> Result<(HidTransport, LinkKind), DeviceError> needs { HidSetup } {
+    open_config(preference)
+}

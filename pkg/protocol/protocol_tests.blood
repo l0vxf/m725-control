@@ -1,0 +1,441 @@
+namespace m725.protocol
+
+priv fn hex(s: str) -> Vec<u8> {
+    let clean = std.text.replace(std.text.replace(std.text.replace(s, " ", ""), "\n", ""), "\r", "")
+    std.text.from_hex(clean) ?? {
+        let empty: Vec<u8> = []
+        empty
+    }
+}
+
+priv fn frame64(s: str) -> [u8; 64] {
+    let v = hex(s)
+    let out = [0u8; 64]
+    for i in 0..v.len() {
+        out[i] = v[i]
+    }
+    out
+}
+
+priv fn fixed34(s: str) -> [u8; 34] {
+    let v = hex(s)
+    let out = [0u8; 34]
+    for i in 0..34 {
+        out[i] = v[i]
+    }
+    out
+}
+
+priv fn fixed86(s: str) -> [u8; 86] {
+    let v = hex(s)
+    let out = [0u8; 86]
+    for i in 0..86 {
+        out[i] = v[i]
+    }
+    out
+}
+
+priv fn fixed126(s: str) -> [u8; 126] {
+    let v = hex(s)
+    let out = [0u8; 126]
+    for i in 0..v.len() {
+        out[i] = v[i]
+    }
+    out
+}
+
+const OP01: str = "04010001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+const OP02: str = "04020002000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+const POLL_REQ: str = "041C001A020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+const POLL_RSP: str = "041C001A0200000064020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+const OP03_REQ: str = "04250003220000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+const OP03_RSP: str = "0425000322000000AA550000202A1803012589269500E40000050000000000000000000000000000000000000000000000000000000000000000000000000000"
+const OP05_1_REQ: str = "04060005010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+const OP05_56_REQ: str = "043D0005380000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+const OP05_56_RSP: str = "043D00053800000000010402000100FF000000020200010007079001FF000001000F0F20030000FF01001F1F400600FF0001002F2F800C00FFFF01004F4F0019"
+const OP05_30_REQ: str = "045B00051E3800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+const OP06_C1_REQ: str = "044F09063800000000010402000100FF000000030200010007079001FF000001000F0F20030000FF01001F1F400600FF0001002F2F800C00FFFF01004F4F0019"
+const OP06_C2_REQ: str = "04A508061E380000FF00FF000003030000000000000003030000000000030A030A010000000000FF01001F1F400600FF0001002F2F800C00FFFF01004F4F0019"
+const OP07_56_REQ: str = "043F0007380000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+const OP09_C1_REQ: str = "045D020938000000100100100400100200130300100800130300A03000A031000000000000000000000000000000000000000000000000000000000000000000"
+const HANDSHAKE: str = "04AA00AA000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+const WRITE_BLOCK: str = "00010402000100FF000000030200010007079001FF000001000F0F20030000FF01001F1F400600FF0001002F2F800C00FFFF01004F4F0019FF00FF000003030000000000000003030000000000030A030A0100000000"
+const TEMPLATE_WRITE_BLOCK: str = "00010402000100FF000000020200010007079001FF000001000F0F20030000FF01001F1F400600FF0001002F2F800C00FFFF01004F4F0019FF00FF000003030000000000000003030000000000030A030A0100000000"
+const READ_BLOCK: str = "00010402000100FF000000020200010007079001FF000001000F0F20030000FF01001F1F400600FF0001002F2F800C00FFFF01004F4F0019FF00FF000000000000000000000000000000000000030A030A0100000000"
+
+test "checksum matches captured requests" {
+    let cases = [OP01, OP02, POLL_REQ, OP03_REQ, OP05_1_REQ, OP05_56_REQ, OP05_30_REQ, OP07_56_REQ, OP06_C1_REQ, OP06_C2_REQ, OP09_C1_REQ]
+    for raw in cases {
+        let f = frame64(raw)
+        let stored = f[1].to_u16() | (f[2].to_u16() << 8)
+        assert checksum(f) == stored
+        assert f[0] == REPORT_ID
+    }
+}
+
+test "build request matches captured and checks payload bounds" {
+    assert build_request(OP_BEGIN, 0, [])? == frame64(OP01)
+    assert build_request(OP_END, 0, [])? == frame64(OP02)
+    assert build_request(OP_POLL, 0, [0u8, 0u8])? == frame64(POLL_REQ)
+    assert build_request(OP_READ_DESCRIPTOR, 0, [0u8; 34])? == frame64(OP03_REQ)
+    assert build_request(OP_READ_SETTINGS, 0, [0u8; 1])? == frame64(OP05_1_REQ)
+    assert build_request(OP_READ_SETTINGS, 0, [0u8; 56])? == frame64(OP05_56_REQ)
+    assert build_request(OP_READ_SETTINGS, 56, [0u8; 30])? == frame64(OP05_30_REQ)
+    assert build_request(OP_READ_KEYMAP, 0, [0u8; 56])? == frame64(OP07_56_REQ)
+    assert handshake() == frame64(HANDSHAKE)
+    let f = build_request(OP_WRITE_SETTINGS, 0x1234, [0x11, 0x22, 0x33])?
+    assert f[5] == 0x34
+    assert f[6] == 0x12
+    assert f[8] == 0x11
+    let stored = f[1].to_u16() | (f[2].to_u16() << 8)
+    assert stored == checksum(f)
+    let too_long = [0u8; 57]
+    let r = try build_request(OP_WRITE_SETTINGS, 0, too_long)
+    assert r == .Err(.PayloadTooLong { len: 57, max: 56 })
+}
+
+test "parse request and validate reply" {
+    let payload = [0xA5u8; 30]
+    let f = build_request(OP_WRITE_SETTINGS, 56, payload)?
+    let req = parse_request(f)?
+    assert req.opcode == OP_WRITE_SETTINGS
+    assert req.offset == 56
+    assert req.len == 30
+    for i in 0..30 {
+        assert req.payload[i] == 0xA5
+    }
+    let captured = frame64(OP05_56_REQ)
+    let rsp = frame64(OP05_56_RSP)
+    let data = validate_reply(captured, rsp)?
+    assert data.len == 56
+    let req2 = frame64(OP03_REQ)
+    let rsp2 = frame64(OP03_RSP)
+    let d2 = validate_reply(req2, rsp2)?
+    assert d2.len == 34
+    assert d2.bytes[0] == 0xAA
+    assert d2.bytes[1] == 0x55
+    let poll_req = frame64(POLL_REQ)
+    let poll_rsp = frame64(POLL_RSP)
+    let d3 = validate_reply(poll_req, poll_rsp)?
+    assert d3.len == 2
+    assert d3.bytes[0] == 0x64
+    assert d3.bytes[1] == 0x02
+    let bad_id = frame64(POLL_REQ)
+    bad_id[0] = 0x05
+    let bad = try parse_request(bad_id)
+    assert bad == .Err(.BadReportId { actual: 0x05 })
+    let bad_rsp = frame64(OP03_RSP)
+    bad_rsp[7] = 0xFF
+    let rerr = try validate_reply(req2, bad_rsp)
+    assert rerr == .Err(.DeviceStatus { status: 0xFF })
+}
+
+test "battery decoding" {
+    let r = BatteryReading.decode([0x61, 0x00])?
+    assert r.percent == 97
+    assert r.power == .NotCharging
+    assert r.label() == "97% (not charging)"
+    let r2 = BatteryReading.decode([0x63, 0x01])?
+    assert r2.percent == 99
+    assert r2.power == .Charging
+    let r3 = BatteryReading.decode([0x64, 0x02])?
+    assert r3.label() == "100% (fully charged)"
+    assert (try BatteryReading.decode([0x61])) == .Err(.TooShort { actual: 1 })
+    assert (try BatteryReading.decode([101, 0x00])) == .Err(.PercentOutOfRange { value: 101 })
+    assert (try BatteryReading.decode([0x61, 0x03])) == .Err(.UnknownPowerState { code: 3 })
+    assert PowerState.from_code(3).is_none()
+    assert PowerState.Charging.code() == 1
+    assert PowerState.FullyCharged.label() == "fully charged"
+}
+
+test "descriptor magic" {
+    let raw = fixed34("AA550000202A1803012589269500E400000500000000000000000000000000000000")
+    let d = DescriptorBlock.from_bytes(raw)
+    assert d.magic() == 0x55AA
+    assert d.magic_ok()
+    let z = [0u8; 34]
+    assert !DescriptorBlock.from_bytes(z).magic_ok()
+}
+
+test "chunk builders match captures" {
+    assert read_descriptor() == frame64(OP03_REQ)
+    let chunks = read_settings_chunks()
+    assert chunks[0] == frame64(OP05_1_REQ)
+    assert chunks[1] == frame64(OP05_56_REQ)
+    assert chunks[2] == frame64(OP05_30_REQ)
+    let blk = SettingsBlock.from_bytes(fixed86(READ_BLOCK))
+    blk.set_polling(.Hz1000)
+    let wire = blk.write_bytes()
+    let w = write_settings_chunks(wire)
+    assert w[0] == frame64(OP06_C1_REQ)
+    let req2 = parse_request(w[1])?
+    assert req2.offset == 56
+    assert req2.len == 30
+    for i in 0..30 {
+        assert req2.payload[i] == wire[56 + i]
+    }
+    assert is_captured_shape(.Wired, OP_WRITE_SETTINGS, 56, 0)
+    assert !is_captured_shape(.Receiver, OP_WRITE_SETTINGS, 56, 0)
+    assert is_captured_shape(.Receiver, OP_HANDSHAKE, 0, 0)
+    assert !is_captured_shape(.Wired, OP_HANDSHAKE, 0, 0)
+    assert is_captured_shape(.Receiver, OP_WRITE_MACROS, 24, 48)
+    assert !is_captured_shape(.Receiver, OP_WRITE_MACROS, 24, 12)
+    let empty: Vec<u8> = []
+    assert (try write_macro_chunks_for(empty, .Wired)) == .Err(.Empty)
+    let big = [0u8; 57]
+    assert (try write_macro_chunks_for(big, .Wired)) == .Err(.WiredTooLong { len: 57, max: 56 })
+    let p = [0u8; 52]
+    let mc = write_macro_chunks_for(p, .Receiver)?
+    assert mc.len() == 3
+    assert parse_request(mc[0])?.len == 24
+    assert parse_request(mc[2])?.offset == 48
+    assert parse_request(mc[2])?.len == 4
+}
+
+test "settings block read modify write" {
+    let b = SettingsBlock.from_bytes(fixed86(READ_BLOCK))
+    assert b.polling_raw() == 0x02
+    match b.polling() {
+        .Some(r) => assert r == .Hz500
+        .None => assert false
+    }
+    assert b.active_preset_index() == 2
+    let p0 = b.preset(0)?
+    assert p0.is_enabled()
+    match p0.dpi {
+        .Some(v) => assert v == 400
+        .None => assert false
+    }
+    assert p0.dpi_encoded == 0x0707
+    assert p0.second_raw == 400
+    assert p0.rgb == [0xFFu8, 0x00, 0x00]
+    let p4 = b.preset(4)?
+    match p4.dpi {
+        .Some(v) => assert v == 4000
+        .None => assert false
+    }
+    assert p4.second_raw == 6400
+    assert (try b.preset(5)) == .Err(.InvalidPresetIndex(5))
+    assert b.write_bytes() == fixed86(TEMPLATE_WRITE_BLOCK)
+    let b2 = SettingsBlock.from_bytes(fixed86(READ_BLOCK))
+    b2.set_debounce(.Ms12)
+    b2.set_sleep_minutes(.BtLevel1, 15)?
+    let wb = b2.write_bytes()
+    assert wb[81] == 2
+    assert wb[77] == 15
+    assert wb[61] == 3
+    assert wb[70] == 3
+    b2.set_preset_dpi(1, 750)?
+    let p1 = b2.preset(1)?
+    match p1.dpi {
+        .Some(v) => assert v == 750
+        .None => assert false
+    }
+    assert p1.second_raw == 800
+    assert (try b2.set_preset_dpi(1, 350)) == .Err(.Dpi(.Unverified(350)))
+    assert (try b2.set_preset_dpi(1, 425)) == .Err(.Dpi(.NotMultipleOf50(425)))
+    b2.set_preset_dpi_unverified(0, 6400)?
+    match b2.preset(0)?.dpi {
+        .Some(v) => assert v == 6400
+        .None => assert false
+    }
+    assert (try b2.set_sleep_minutes(.BtLevel2, 3)) == .Err(.Sleep(.NotCaptured { field: .BtLevel2, minutes: 3 }))
+    b2.set_sleep_minutes_unverified(.BtLevel2, 3)?
+    assert b2.sleep_minutes(.BtLevel2) == 3
+    assert encode_dpi(4050)? == 0x5050
+    assert decode_dpi(0x0708).is_none()
+    assert decode_dpi(0x0101) == .Some(100)
+    assert decode_dpi(0xFFFF) == .Some(12800)
+    assert PollingRate.Hz1000.hz() == 1000
+    assert Debounce.Ms8.ms() == 8
+}
+
+test "keymap codec and actions" {
+    let raw = fixed126("100100100400100200101000100800130300A03000A03100")
+    let km = KeyMapBlock.from_bytes(raw)
+    assert km.code(0)? == 0x100100
+    assert km.code(1)? == 0x100400
+    assert km.code(2)? == 0x100200
+    assert km.code(3)? == 0x101000
+    assert km.code(4)? == 0x100800
+    assert km.code(5)? == 0x130300
+    assert km.code(6)? == 0xA03000
+    assert km.code(7)? == 0xA03100
+    assert (try km.code(42)) == .Err(.InvalidRecordIndex(42))
+    km.set_code(3, 0x130300)?
+    assert km.code(3)? == 0x130300
+    assert encode_key_code(0x100100)? == [0x10u8, 0x01, 0x00]
+    assert (try encode_key_code(0x01000000)) == .Err(.CodeOutOfRange(0x01000000))
+    assert decode_key_code([0x10u8, 0x01, 0x00]) == 0x100100
+    assert FixedAction.Back.name() == "back"
+    assert FixedAction.Back.display() == "Back"
+    assert FixedAction.Back.code() == 0x100800
+    assert FixedAction.Back.support() == .LiveTested
+    assert FixedAction.DpiCycle.support() == .Confirmed
+    assert FixedAction.DpiPlus.support() == .Experimental
+    assert FixedAction.LeftClick.name() == "left-click"
+    assert FIXED_ACTIONS.len() == 40
+    assert known_key_codes().len() == 40
+    let fallback_key = KeyboardKey { usage: 0, name: "", label: "" }
+    let key_a = keyboard_key_by_name("a") ?? fallback_key
+    assert key_a.usage == 0x04
+    assert (keyboard_key_by_name("enter") ?? fallback_key).usage == 0x28
+    assert (keyboard_key_by_usage(0x04) ?? fallback_key).name == "a"
+    assert keyboard_key_by_usage(0x03).is_none()
+    assert KEYBOARD_KEYS.len() == 106
+    let ctrl = KeyboardModifiers.bits(MOD_CTRL)
+    assert ctrl == 1
+    let mods = MOD_CTRL.union(MOD_SHIFT)
+    assert mods.bits() == 3
+    assert mods.contains(MOD_CTRL)
+    assert !mods.contains(MOD_ALT)
+    assert KeyboardModifiers.from_bits(16).is_none()
+    let fire = encode_key_action(.Fire { interval_ms: 50, count: 2 })?
+    assert fire == 0x143202
+    match decode_key_action(fire) {
+        .Some(a) => match a {
+            .Fire { interval_ms, count } => assert interval_ms == 50 && count == 2
+            _ => assert false
+        }
+        .None => assert false
+    }
+    assert action_support(.Fire { interval_ms: 50, count: 2 }) == .Confirmed
+    assert action_support(.Fire { interval_ms: 10, count: 3 }) == .Confirmed
+    assert action_support(.Fire { interval_ms: 11, count: 3 }) == .Experimental
+    let kb = encode_key_action(.Keyboard { modifiers: MOD_CTRL, key: key_a.clone() })?
+    assert kb == 0x200104
+    match decode_key_action(kb) {
+        .Some(a) => assert action_display(a) == "Keyboard Ctrl + A"
+        .None => assert false
+    }
+    assert action_display(.Fixed(.DpiCycle)) == "DPI Cycle"
+    assert action_support(.Keyboard { modifiers: MOD_SHIFT, key: key_a.clone() }) == .Experimental
+    assert (try encode_key_action(.Fire { interval_ms: 0, count: 2 })) == .Err(.FireZeroInterval)
+    let info = KeyCodeInfo { code: 0, name: "", support: .Confirmed }
+    assert (key_code_info(0x100800) ?? info).name == "back"
+    assert (key_code_by_name("back") ?? info).code == 0x100800
+    assert key_code_by_name("nope").is_none()
+}
+
+test "macro payload and references" {
+    let events: Vec<MacroEvent> = [
+        MacroEvent.key(453, 0x04, true),
+        MacroEvent.key(0, 0x04, false)
+    ]
+    let m = Macro { guid: "g", name: "m", events }
+    let macros: Vec<Macro> = [m]
+    let payload = build_macro_payload(macros)?
+    let expected = hex("AA55 1E00 0100 00000000000000000000 1200 0200 0000 C501 8A04 0000 0A04")
+    assert payload.len() == 30
+    for i in 0..30 {
+        assert payload[i] == expected[i]
+    }
+    let empty_events: Vec<MacroEvent> = []
+    let empty_m = Macro { guid: "g", name: "m", events: empty_events }
+    let e1: Vec<Macro> = [empty_m]
+    assert (try build_macro_payload(e1)) == .Err(.EmptyMacro { index: 0 })
+    let none: Vec<Macro> = []
+    assert (try build_macro_payload(none)) == .Err(.NoMacros)
+    assert (macro_key_label(0x04) ?? "") == "A"
+    assert (macro_key_label(0xE0) ?? "") == "Left Ctrl"
+    assert macro_key_label(0x00).is_none()
+    assert (macro_mouse_button_label(1) ?? "") == "Left"
+    assert macro_mouse_button_label(4).is_none()
+    assert MACRO_MODIFIER_KEYS.len() == 8
+    assert macro_event_label(.key(0, 0x04, true)) == "A"
+    assert macro_event_label(.mouse(0, 3, true)) == "Mouse Middle"
+    assert macro_event_label(.mouse(0, 9, true)) == "Mouse button 9"
+    assert macro_event_support(.key(0, 0x04, true)) == .Confirmed
+    assert macro_event_support(.key(0, 0x07, true)) == .Experimental
+    assert macro_event_support(.mouse(0, 3, true)) == .Experimental
+    let mref = MacroRef { index: 2, release: .ReleaseStop }
+    assert encode_macro_ref(mref)? == 0x700201
+    match decode_macro_ref(0x700201) {
+        .Some(r) => assert r == mref
+        .None => assert false
+    }
+    let rr = MacroRef { index: 4, release: .Repeat(7) }
+    assert encode_macro_ref(rr)? == 0x710407
+    match decode_macro_ref(0x710407) {
+        .Some(r) => assert r == rr
+        .None => assert false
+    }
+    assert (try encode_macro_ref(MacroRef { index: 0, release: .Repeat(0) })) == .Err(.InvalidRepeatCount { count: 0 })
+    assert decode_macro_ref(0x710400).is_none()
+    assert is_unsupported_macro_code(0x710400)
+    assert !is_unsupported_macro_code(0x700200)
+    assert macro_release_short_label(.Repeat(3)) == "3 times"
+    assert MacroRelease.PressDown.label() == "Press Down"
+    assert MacroRelease.Repeat(2).label() == "Stop after 2 times"
+    let lib: Vec<Macro> = [
+        Macro { guid: "a", name: "First", events: [MacroEvent.key(0, 0x04, true)] },
+        Macro { guid: "b", name: "Second", events: [MacroEvent.key(0, 0x05, true)] }
+    ]
+    assert (macro_ref_display(0x700000, lib) ?? "") == "Macro First · Regular"
+    assert (macro_ref_display(0x700501, lib) ?? "") == "Macro #5 Release Stop (not in library)"
+    assert macro_ref_resolves(0x700001, lib)
+    assert !macro_ref_resolves(0x700201, lib)
+    assert macro_list_needs_experimental(lib) == false
+    validate_macro_event(.key(0, 0x04, true))?
+}
+
+test "macro file format and parsing round trip" {
+    let events: Vec<MacroEvent> = [
+        MacroEvent.key(453, 0x04, true),
+        MacroEvent.key(1453, 0x04, false),
+        MacroEvent.mouse(30, 1, true)
+    ]
+    let macros: Vec<Macro> = [
+        Macro { guid: "g-1", name: "One", events },
+        Macro { guid: "g-2", name: "Two", events: [MacroEvent.mouse(5, 2, false)] }
+    ]
+    let lib_text = format_macro_library(macros)
+    let parsed = parse_macro_library(lib_text)?
+    assert parsed.len() == 2
+    assert parsed[0].guid == "g-1"
+    assert parsed[0].name == "One"
+    assert parsed[0].events.len() == 3
+    assert parsed[0].events[0].delay_ms == 453
+    assert parsed[0].events[0].down == true
+    assert parsed[0].events[2].code == 1
+    assert parsed[1].events[0].button == 2
+    assert format_macro_library(parsed) == lib_text
+    let mac_text = format_mac_file(macros[0])
+    let single = parse_mac_object(mac_text)?
+    assert single.guid == "g-1"
+    assert single.name == "One"
+    assert single.events.len() == 3
+    assert format_mac_file(single) == mac_text
+    let parsed_any = parse_macros_file(mac_text)?
+    assert parsed_any.len() == 1
+    let parsed_lib = parse_macros_file(lib_text)?
+    assert parsed_lib.len() == 2
+    let external_mac = "{\"Events\":[{\"Action\":\"down\",\"Button\":4,\"Delay\":\"12\",\"Type\":10},{\"Action\":\"up\",\"Button\":4,\"Delay\":0,\"Type\":10}],\"Version\":64}"
+    let ext = parse_mac_object(external_mac)?
+    assert ext.guid == ""
+    assert ext.name == ""
+    assert ext.events[0].delay_ms == 12
+    let escaped = "{\"Guid\":\"g\\\"x\",\"MacroName\":\"A\\nB\",\"Events\":[{\"Action\":\"down\",\"Button\":5,\"Delay\":\"7\",\"Type\":10}]}"
+    let esc = parse_mac_object(escaped)?
+    assert esc.guid == "g\"x"
+    assert esc.name == "A\nB"
+    let bad_res = try parse_macro_library("{\"Format\":\"other\"}")
+    let bad = match bad_res {
+        .Err(e) => e.message
+        .Ok(_) => ""
+    }
+    assert bad == "unsupported macro library format \"other\" (expected \"m725-control-macros\")"
+    let empty_res = try parse_macro_library("   ")
+    let empty_err = match empty_res {
+        .Err(e) => e.message
+        .Ok(_) => ""
+    }
+    assert empty_err == "the file is empty"
+    let action_res = try parse_mac_object("{\"Events\":[{\"Action\":\"press\",\"Button\":1,\"Delay\":0,\"Type\":10}]}")
+    let bad_action = match action_res {
+        .Err(e) => e.message
+        .Ok(_) => ""
+    }
+    assert bad_action == "The .mac file event 1: unsupported Action \"press\" (expected \"down\" or \"up\")"
+    validate_macro_library(macros)?
+}

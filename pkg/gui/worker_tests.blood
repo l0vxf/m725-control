@@ -1,0 +1,994 @@
+namespace m725.gui
+
+// Worker tests mirrored from crates/m725-gui/tests/worker.rs.
+
+priv const WORKER_TEST_LIVE_SETTINGS: str = "00010402000100ff000000020200010007079001ff000001000e0e20030000ff01001f1f400600ff0001002f2f800c00ffff010050500019ff00ff000003030000000000000003030000000000030a030a0100000000"
+
+priv fn worker_test_baseline() -> m725.device.Snapshot {
+    m725.device.Snapshot {
+        settings: m725.protocol.SettingsBlock.from_bytes(m725.cli.fx_block86(WORKER_TEST_LIVE_SETTINGS))
+        keymap: m725.cli.fx_keymap_read()
+        descriptor: m725.protocol.DescriptorBlock.from_bytes(m725.cli.fx_descriptor())
+    }
+}
+
+priv fn worker_test_settings_with_polling(rate: m725.protocol.PollingRate) -> m725.protocol.SettingsBlock {
+    let settings = worker_test_baseline().settings
+    settings.set_polling(rate)
+    settings
+}
+
+priv fn worker_test_keymap_with_record3(code: u32) -> m725.protocol.KeyMapBlock {
+    let keymap = worker_test_baseline().keymap
+    keymap.set_code(3, code) catch { _ => { assert false } }
+    keymap
+}
+
+priv fn worker_test_memory(move state: DeviceState, fallback: m725.device.Snapshot) -> MemoryDevice {
+    match move state {
+        .Memory(m) => m
+        .Hid => {
+            assert false
+            MemoryDevice.new(fallback)
+        }
+        .HidLink(_link) => {
+            assert false
+            MemoryDevice.new(fallback)
+        }
+    }
+}
+
+priv fn worker_test_applied_index(events: [Event]) -> u64 {
+    for i in 0..events.len() {
+        match events[i] {
+            .Applied(_) => return i
+            _ => ()
+        }
+    }
+    assert false
+    0u64
+}
+
+priv fn worker_test_wake_busy_count(events: [Event]) -> u64 {
+    let count = 0u64
+    for i in 0..events.len() {
+        match events[i] {
+            .Busy(text) => {
+                if text.contains("wireless mouse to wake") {
+                    count = count + 1u64
+                }
+            }
+            _ => ()
+        }
+    }
+    count
+}
+
+priv fn worker_test_events_have_link(events: [Event]) -> bool {
+    for i in 0..events.len() {
+        match events[i] {
+            .Link(_) => return true
+            _ => ()
+        }
+    }
+    false
+}
+
+test "worker_refresh_reads_snapshot_and_emits_busy_then_result" {
+    provide { m725.gui.MemoryDeviceIo, std.sys.Clock.Fixed } {
+        let baseline = worker_test_baseline()
+        let state = DeviceState.Memory(MemoryDevice.new(baseline))
+        let events = process_command(mut state, .Refresh)
+        assert events.len() == 4u64
+        match events[0] {
+            .Busy(text) => assert text == "Reading from mouse..."
+            _ => assert false
+        }
+        match events[1] {
+            .Link(kind) => assert kind == .Wired
+            _ => assert false
+        }
+        match events[2] {
+            .Refreshed(result) => match result {
+                .Ok(snapshot) => assert snapshot == baseline
+                .Err(_) => assert false
+            }
+            _ => assert false
+        }
+        match events[3] {
+            .Battery(result) => match result {
+                .Ok(reading) => {
+                    assert reading.percent == 98u8
+                    assert reading.power == .NotCharging
+                }
+                .Err(_) => assert false
+            }
+            _ => assert false
+        }
+        let mem = worker_test_memory(state, baseline)
+        assert mem.writes.len() == 0u64
+        assert mem.battery_calls == 1u64
+    }
+}
+
+test "worker_refresh_reports_connection_errors" {
+    provide { m725.gui.MemoryDeviceIo, std.sys.Clock.Fixed } {
+        let baseline = worker_test_baseline()
+        let mem = MemoryDevice.new(baseline)
+        mem.fail_connect = .Some("no wired Redragon M725-LIT config collection found".clone())
+        let state = DeviceState.Memory(mem)
+        let events = process_command(mut state, .Refresh)
+        assert events.len() == 2u64
+        match events[0] {
+            .Busy(text) => assert text == "Reading from mouse..."
+            _ => assert false
+        }
+        let message = match events[1] {
+            .Refreshed(result) => match result {
+                .Err(message) => message.clone()
+                .Ok(_) => { assert false; "" }
+            }
+            _ => { assert false; "" }
+        }
+        assert message.contains("no wired Redragon")
+        assert !worker_test_events_have_link(events)
+    }
+}
+
+test "worker_refresh_reports_receiver_link" {
+    provide { m725.gui.MemoryDeviceIo, std.sys.Clock.Fixed } {
+        let baseline = worker_test_baseline()
+        let mem = MemoryDevice.new(baseline)
+        mem.link = .Receiver
+        let state = DeviceState.Memory(mem)
+        let events = process_command(mut state, .Refresh)
+        assert events.len() == 4u64
+        match events[1] {
+            .Link(kind) => assert kind == .Receiver
+            _ => assert false
+        }
+        match events[2] {
+            .Refreshed(result) => match result {
+                .Ok(snapshot) => assert snapshot == baseline
+                .Err(_) => assert false
+            }
+            _ => assert false
+        }
+        match events[3] {
+            .Battery(result) => match result {
+                .Ok(reading) => {
+                    assert reading.percent == 98u8
+                    assert reading.power == .NotCharging
+                }
+                .Err(_) => assert false
+            }
+            _ => assert false
+        }
+        let mem = worker_test_memory(state, baseline)
+        assert mem.battery_calls == 1u64
+    }
+}
+
+test "worker_refresh_retries_sleeping_receiver_and_emits_wake_busy" {
+    provide { m725.gui.MemoryDeviceIo, std.sys.Clock.Fixed } {
+        let baseline = worker_test_baseline()
+        let mem = MemoryDevice.new(baseline)
+        mem.link = .Receiver
+        mem.read_all_failures.push(.HandshakeRejected { reply: 0 })
+        let state = DeviceState.Memory(mem)
+        let events = process_command(mut state, .Refresh)
+        assert events.len() >= 4u64
+        match events[0] {
+            .Busy(text) => assert text == "Reading from mouse..."
+            _ => assert false
+        }
+        match events[1] {
+            .Link(kind) => assert kind == .Receiver
+            _ => assert false
+        }
+        let wake_index = 0u64
+        let found_wake = false
+        for i in 0..events.len() {
+            match events[i] {
+                .Busy(text) => {
+                    if text.contains("wireless mouse to wake") {
+                        wake_index = i
+                        found_wake = true
+                        break
+                    }
+                }
+                _ => ()
+            }
+        }
+        assert found_wake
+        assert wake_index > 1u64
+        let found_refreshed = false
+        for i in 0..events.len() {
+            match events[i] {
+                .Refreshed(result) => match result {
+                    .Ok(snapshot) => {
+                        if snapshot == baseline {
+                            found_refreshed = true
+                        }
+                    }
+                    .Err(_) => ()
+                }
+                _ => ()
+            }
+        }
+        assert found_refreshed
+        assert wake_index + 1u64 < events.len()
+        match events[events.len() - 1u64] {
+            .Battery(result) => match result {
+                .Ok(_) => ()
+                .Err(_) => assert false
+            }
+            _ => assert false
+        }
+        let mem = worker_test_memory(state, baseline)
+        assert mem.read_all_calls == 2u64
+        assert mem.battery_calls == 1u64
+        assert mem.writes.len() == 0u64
+    }
+}
+
+test "worker_refresh_emits_battery_even_when_the_battery_poll_fails" {
+    provide { m725.gui.MemoryDeviceIo, std.sys.Clock.Fixed } {
+        let baseline = worker_test_baseline()
+        let mem = MemoryDevice.new(baseline)
+        mem.battery_failure = .Some(.Timeout)
+        let state = DeviceState.Memory(mem)
+        let events = process_command(mut state, .Refresh)
+        assert events.len() == 4u64
+        match events[2] {
+            .Refreshed(result) => match result {
+                .Ok(snapshot) => assert snapshot == baseline
+                .Err(_) => assert false
+            }
+            _ => assert false
+        }
+        match events[3] {
+            .Battery(result) => match result {
+                .Err(message) => assert message.contains("timed out")
+                .Ok(_) => assert false
+            }
+            _ => assert false
+        }
+        let mem = worker_test_memory(state, baseline)
+        assert mem.battery_calls == 1u64
+        assert mem.writes.len() == 0u64
+    }
+}
+
+test "worker_battery_failure_after_a_successful_read_replaces_the_reading_with_an_error" {
+    provide { m725.gui.MemoryDeviceIo, std.sys.Clock.Fixed } {
+        let baseline = worker_test_baseline()
+        let state = DeviceState.Memory(MemoryDevice.new(baseline))
+        let first = process_command(mut state, .Refresh)
+        match first[3] {
+            .Battery(result) => match result {
+                .Ok(reading) => assert reading.percent == 98u8
+                .Err(_) => assert false
+            }
+            _ => assert false
+        }
+        let mem = worker_test_memory(state, baseline)
+        mem.battery = m725.protocol.BatteryReading { percent: 41u8, power: .Charging }
+        let state = DeviceState.Memory(mem)
+        let second = process_command(mut state, .Refresh)
+        match second[3] {
+            .Battery(result) => match result {
+                .Ok(reading) => {
+                    assert reading.percent == 41u8
+                    assert reading.power == .Charging
+                }
+                .Err(_) => assert false
+            }
+            _ => assert false
+        }
+        let mem = worker_test_memory(state, baseline)
+        mem.battery_failure = .Some(.Timeout)
+        let state = DeviceState.Memory(mem)
+        let third = process_command(mut state, .Refresh)
+        match third[3] {
+            .Battery(result) => match result {
+                .Err(_) => ()
+                .Ok(_) => assert false
+            }
+            _ => assert false
+        }
+        match third[2] {
+            .Refreshed(result) => match result {
+                .Ok(snapshot) => assert snapshot == baseline
+                .Err(_) => assert false
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "worker_refresh_over_receiver_emits_battery_after_the_wake_retry" {
+    provide { m725.gui.MemoryDeviceIo, std.sys.Clock.Fixed } {
+        let baseline = worker_test_baseline()
+        let mem = MemoryDevice.new(baseline)
+        mem.link = .Receiver
+        mem.read_all_failures.push(.HandshakeRejected { reply: 0 })
+        mem.battery = m725.protocol.BatteryReading { percent: 0u8, power: .FullyCharged }
+        let state = DeviceState.Memory(mem)
+        let events = process_command(mut state, .Refresh)
+        let battery_count = 0u64
+        let battery_index = 0u64
+        for i in 0..events.len() {
+            match events[i] {
+                .Battery(_) => {
+                    battery_count = battery_count + 1u64
+                    battery_index = i
+                }
+                _ => ()
+            }
+        }
+        assert battery_count == 1u64
+        match events[battery_index] {
+            .Battery(result) => match result {
+                .Ok(reading) => {
+                    assert reading.percent == 0u8
+                    assert reading.power == .FullyCharged
+                }
+                .Err(_) => assert false
+            }
+            _ => assert false
+        }
+        let refreshed_index = 0u64
+        let found_refreshed = false
+        for i in 0..events.len() {
+            match events[i] {
+                .Refreshed(result) => match result {
+                    .Ok(_) => {
+                        if !found_refreshed {
+                            refreshed_index = i
+                            found_refreshed = true
+                        }
+                    }
+                    .Err(_) => ()
+                }
+                _ => ()
+            }
+        }
+        assert found_refreshed
+        assert refreshed_index + 1u64 == battery_index
+        assert battery_index == events.len() - 1u64
+        let mem = worker_test_memory(state, baseline)
+        assert mem.battery_calls == 1u64
+        assert mem.writes.len() == 0u64
+    }
+}
+
+test "worker_wired_refresh_does_not_retry_wake_errors" {
+    provide { m725.gui.MemoryDeviceIo, std.sys.Clock.Fixed } {
+        let baseline = worker_test_baseline()
+        let mem = MemoryDevice.new(baseline)
+        mem.link = .Wired
+        mem.read_all_failures.push(.HandshakeRejected { reply: 0 })
+        let state = DeviceState.Memory(mem)
+        let events = process_command(mut state, .Refresh)
+        assert events.len() == 3u64
+        match events[2] {
+            .Refreshed(result) => match result {
+                .Err(message) => assert message.contains("wake handshake")
+                .Ok(_) => assert false
+            }
+            _ => assert false
+        }
+        assert worker_test_wake_busy_count(events) == 0u64
+        let mem = worker_test_memory(state, baseline)
+        assert mem.read_all_calls == 1u64
+    }
+}
+
+test "worker_refresh_after_link_change_reports_new_link" {
+    provide { m725.gui.MemoryDeviceIo, std.sys.Clock.Fixed } {
+        let baseline = worker_test_baseline()
+        let state = DeviceState.Memory(MemoryDevice.new(baseline))
+        let events = process_command(mut state, .Refresh)
+        match events[1] {
+            .Link(kind) => assert kind == .Wired
+            _ => assert false
+        }
+        let mem = worker_test_memory(state, baseline)
+        mem.link = .Receiver
+        let state = DeviceState.Memory(mem)
+        let events = process_command(mut state, .Refresh)
+        match events[1] {
+            .Link(kind) => assert kind == .Receiver
+            _ => assert false
+        }
+    }
+}
+priv fn worker_test_has_text(texts: [str], needle: str) -> bool {
+    for t in texts {
+        if t.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn worker_test_payload(len: u64, byte: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _i in 0..len {
+        out.push(byte)
+    }
+    out
+}
+
+test "worker_apply_writes_settings_and_keymap_and_reports_exact_readback" {
+    provide { m725.gui.MemoryDeviceIo, std.sys.Clock.Fixed } {
+        let baseline = worker_test_baseline()
+        let state = DeviceState.Memory(MemoryDevice.new(baseline))
+        let request = ApplyRequest {
+            settings: .Some(worker_test_settings_with_polling(.Hz1000))
+            keymap: .Some(worker_test_keymap_with_record3(0x130300u32))
+            previous_keymap: baseline.keymap
+            macro_upload: .None
+        }
+        let events = process_command(mut state, .Apply(request))
+        assert events.len() == 4u64
+        match events[0] {
+            .Busy(text) => assert text == "Applying changes..."
+            _ => assert false
+        }
+        match events[1] {
+            .Link(kind) => assert kind == .Wired
+            _ => assert false
+        }
+        let applied_index = worker_test_applied_index(events)
+        assert applied_index == 2u64
+        match events[applied_index] {
+            .Applied(result) => match result {
+                .Ok(report) => {
+                    assert report.settings_applied
+                    assert report.keymap_applied
+                    match report.settings_verdict { .Some(.Exact) => (), _ => assert false }
+                    match report.keymap_verdict { .Some(.Exact) => (), _ => assert false }
+                    assert report.warnings.len() == 0u64
+                    match report.snapshot {
+                        .Some(snapshot) => {
+                            match snapshot.settings.polling() { .Some(.Hz1000) => (), _ => assert false }
+                            assert (snapshot.keymap.code(3) catch { _ => 0u32 }) == 0x130300u32
+                            assert snapshot.descriptor == baseline.descriptor
+                        }
+                        .None => assert false
+                    }
+                }
+                .Err(_) => assert false
+            }
+            _ => assert false
+        }
+        match events[3] {
+            .Battery(result) => match result {
+                .Ok(reading) => {
+                    assert reading.percent == 98u8
+                    assert reading.power == .NotCharging
+                }
+                .Err(_) => assert false
+            }
+            _ => assert false
+        }
+        let mem = worker_test_memory(state, baseline)
+        assert mem.writes.len() == 2u64
+        assert mem.writes[0] == "write_settings"
+        assert mem.writes[1] == "write_keymap"
+        assert mem.battery_calls == 1u64
+    }
+}
+
+test "worker_apply_over_receiver_wakes_reports_link_and_applies_both_blocks" {
+    provide { m725.gui.MemoryDeviceIo, std.sys.Clock.Fixed } {
+        let baseline = worker_test_baseline()
+        let mem = MemoryDevice.new(baseline)
+        mem.link = .Receiver
+        let state = DeviceState.Memory(mem)
+        let request = ApplyRequest {
+            settings: .Some(worker_test_settings_with_polling(.Hz1000))
+            keymap: .Some(worker_test_keymap_with_record3(0x130300u32))
+            previous_keymap: baseline.keymap
+            macro_upload: .None
+        }
+        let events = process_command(mut state, .Apply(request))
+        assert events.len() == 4u64
+        match events[1] {
+            .Link(kind) => assert kind == .Receiver
+            _ => assert false
+        }
+        match events[2] {
+            .Applied(result) => match result {
+                .Ok(report) => {
+                    assert report.settings_applied
+                    assert report.keymap_applied
+                    match report.settings_verdict { .Some(.Exact) => (), _ => assert false }
+                    match report.keymap_verdict { .Some(.Exact) => (), _ => assert false }
+                    assert report.warnings.len() == 0u64
+                    match report.snapshot {
+                        .Some(snapshot) => {
+                            match snapshot.settings.polling() { .Some(.Hz1000) => (), _ => assert false }
+                            assert (snapshot.keymap.code(3) catch { _ => 0u32 }) == 0x130300u32
+                        }
+                        .None => assert false
+                    }
+                }
+                .Err(_) => assert false
+            }
+            _ => assert false
+        }
+        match events[3] {
+            .Battery(result) => match result {
+                .Ok(reading) => {
+                    assert reading.percent == 98u8
+                    assert reading.power == .NotCharging
+                }
+                .Err(_) => assert false
+            }
+            _ => assert false
+        }
+        let mem = worker_test_memory(state, baseline)
+        assert mem.writes.len() == 2u64
+        assert mem.writes[0] == "write_settings"
+        assert mem.writes[1] == "write_keymap"
+        assert mem.battery_calls == 1u64
+        assert mem.wake_calls == 1u64
+    }
+}
+
+test "worker_apply_reports_battery_failure_but_still_applies" {
+    provide { m725.gui.MemoryDeviceIo, std.sys.Clock.Fixed } {
+        let baseline = worker_test_baseline()
+        let mem = MemoryDevice.new(baseline)
+        mem.battery_failure = .Some(.Timeout)
+        let state = DeviceState.Memory(mem)
+        let request = ApplyRequest {
+            settings: .Some(worker_test_settings_with_polling(.Hz1000))
+            keymap: .None
+            previous_keymap: baseline.keymap
+            macro_upload: .None
+        }
+        let events = process_command(mut state, .Apply(request))
+        assert events.len() == 4u64
+        match events[2] {
+            .Applied(result) => match result {
+                .Ok(report) => {
+                    assert report.settings_applied
+                    match report.settings_verdict { .Some(.Exact) => (), _ => assert false }
+                }
+                .Err(_) => assert false
+            }
+            _ => assert false
+        }
+        match events[3] {
+            .Battery(result) => match result {
+                .Err(message) => assert message.contains("timed out")
+                .Ok(_) => assert false
+            }
+            _ => assert false
+        }
+        let mem = worker_test_memory(state, baseline)
+        assert mem.battery_calls == 1u64
+        assert mem.writes.len() == 1u64
+        assert mem.writes[0] == "write_settings"
+    }
+}
+
+test "worker_apply_retries_sleeping_receiver_wake_then_writes" {
+    provide { m725.gui.MemoryDeviceIo, std.sys.Clock.Fixed } {
+        let baseline = worker_test_baseline()
+        let mem = MemoryDevice.new(baseline)
+        mem.link = .Receiver
+        mem.wake_results.push(.Err(.HandshakeRejected { reply: 0 }))
+        mem.wake_results.push(.Ok(()))
+        let state = DeviceState.Memory(mem)
+        let request = ApplyRequest {
+            settings: .Some(worker_test_settings_with_polling(.Hz1000))
+            keymap: .None
+            previous_keymap: baseline.keymap
+            macro_upload: .None
+        }
+        let events = process_command(mut state, .Apply(request))
+        match events[0] {
+            .Busy(text) => assert text == "Applying changes..."
+            _ => assert false
+        }
+        match events[1] {
+            .Link(kind) => assert kind == .Receiver
+            _ => assert false
+        }
+        let wake_index = 0u64
+        let found_wake = false
+        for i in 0..events.len() {
+            match events[i] {
+                .Busy(text) => {
+                    if text.contains("wireless mouse to wake") {
+                        wake_index = i
+                        found_wake = true
+                        break
+                    }
+                }
+                _ => ()
+            }
+        }
+        assert found_wake
+        assert wake_index > 1u64
+        let applied_index = worker_test_applied_index(events)
+        match events[applied_index] {
+            .Applied(result) => match result {
+                .Ok(report) => {
+                    assert report.settings_applied
+                    assert !report.keymap_applied
+                    match report.settings_verdict { .Some(.Exact) => (), _ => assert false }
+                    match report.snapshot {
+                        .Some(snapshot) => {
+                            match snapshot.settings.polling() { .Some(.Hz1000) => (), _ => assert false }
+                        }
+                        .None => assert false
+                    }
+                }
+                .Err(_) => assert false
+            }
+            _ => assert false
+        }
+        match events[events.len() - 1u64] {
+            .Battery(result) => match result {
+                .Ok(_) => ()
+                .Err(_) => assert false
+            }
+            _ => assert false
+        }
+        let mem = worker_test_memory(state, baseline)
+        assert mem.wake_calls == 2u64
+        assert mem.writes.len() == 1u64
+        assert mem.writes[0] == "write_settings"
+    }
+}
+test "worker_apply_on_receiver_with_stale_keymap_readback_warns" {
+    provide { m725.gui.MemoryDeviceIo, std.sys.Clock.Fixed } {
+        let baseline = worker_test_baseline()
+        let mem = MemoryDevice.new(baseline)
+        mem.link = .Receiver
+        mem.stale_keymap_readback = true
+        let state = DeviceState.Memory(mem)
+        let request = ApplyRequest {
+            settings: .None
+            keymap: .Some(worker_test_keymap_with_record3(0x130300u32))
+            previous_keymap: baseline.keymap
+            macro_upload: .None
+        }
+        let events = process_command(mut state, .Apply(request))
+        match events[0] {
+            .Busy(text) => assert text == "Applying changes..."
+            _ => assert false
+        }
+        match events[1] {
+            .Link(kind) => assert kind == .Receiver
+            _ => assert false
+        }
+        let applied_index = worker_test_applied_index(events)
+        match events[applied_index] {
+            .Applied(result) => match result {
+                .Ok(report) => {
+                    assert !report.settings_applied
+                    assert report.keymap_applied
+                    match report.settings_verdict { .None => (), _ => assert false }
+                    match report.keymap_verdict { .Some(.StaleEqualsPrevious) => (), _ => assert false }
+                    assert worker_test_has_text(report.warnings, "read-back")
+                    match report.snapshot {
+                        .Some(snapshot) => {
+                            assert (snapshot.keymap.code(3) catch { _ => 0u32 }) == 0x130300u32
+                        }
+                        .None => assert false
+                    }
+                }
+                .Err(_) => assert false
+            }
+            _ => assert false
+        }
+        let mem = worker_test_memory(state, baseline)
+        assert mem.writes.len() == 1u64
+        assert mem.writes[0] == "write_keymap"
+    }
+}
+
+test "worker_apply_handles_stale_keymap_readback_as_acknowledged_write" {
+    provide { m725.gui.MemoryDeviceIo, std.sys.Clock.Fixed } {
+        let baseline = worker_test_baseline()
+        let mem = MemoryDevice.new(baseline)
+        mem.stale_keymap_readback = true
+        let state = DeviceState.Memory(mem)
+        let request = ApplyRequest {
+            settings: .None
+            keymap: .Some(worker_test_keymap_with_record3(0x130300u32))
+            previous_keymap: baseline.keymap
+            macro_upload: .None
+        }
+        let events = process_command(mut state, .Apply(request))
+        let applied_index = worker_test_applied_index(events)
+        match events[applied_index] {
+            .Applied(result) => match result {
+                .Ok(report) => {
+                    assert !report.settings_applied
+                    assert report.keymap_applied
+                    match report.settings_verdict { .None => (), _ => assert false }
+                    match report.keymap_verdict { .Some(.StaleEqualsPrevious) => (), _ => assert false }
+                    assert worker_test_has_text(report.warnings, "read-back")
+                    match report.snapshot {
+                        .Some(snapshot) => {
+                            assert (snapshot.keymap.code(3) catch { _ => 0u32 }) == 0x130300u32
+                        }
+                        .None => assert false
+                    }
+                }
+                .Err(_) => assert false
+            }
+            _ => assert false
+        }
+        let mem = worker_test_memory(state, baseline)
+        assert mem.writes.len() == 1u64
+        assert mem.writes[0] == "write_keymap"
+    }
+}
+
+test "worker_apply_reports_settings_readback_mismatch_and_skips_keymap" {
+    provide { m725.gui.MemoryDeviceIo, std.sys.Clock.Fixed } {
+        let baseline = worker_test_baseline()
+        let mem = MemoryDevice.new(baseline)
+        mem.corrupt_settings_readback = true
+        let state = DeviceState.Memory(mem)
+        let request = ApplyRequest {
+            settings: .Some(worker_test_settings_with_polling(.Hz1000))
+            keymap: .Some(worker_test_keymap_with_record3(0x130300u32))
+            previous_keymap: baseline.keymap
+            macro_upload: .None
+        }
+        let events = process_command(mut state, .Apply(request))
+        match events[events.len() - 1u64] {
+            .Applied(result) => match result {
+                .Err(message) => assert message.contains("Settings read-back verification failed")
+                .Ok(_) => assert false
+            }
+            _ => assert false
+        }
+        let mem = worker_test_memory(state, baseline)
+        assert mem.writes.len() == 1u64
+        assert mem.writes[0] == "write_settings"
+    }
+}
+
+test "worker_apply_reports_unexpected_keymap_readback_mismatch" {
+    provide { m725.gui.MemoryDeviceIo, std.sys.Clock.Fixed } {
+        let baseline = worker_test_baseline()
+        let mem = MemoryDevice.new(baseline)
+        mem.keymap_readback_override = .Some(worker_test_keymap_with_record3(0x100200u32))
+        let state = DeviceState.Memory(mem)
+        let request = ApplyRequest {
+            settings: .None
+            keymap: .Some(worker_test_keymap_with_record3(0x130300u32))
+            previous_keymap: baseline.keymap
+            macro_upload: .None
+        }
+        let events = process_command(mut state, .Apply(request))
+        match events[events.len() - 1u64] {
+            .Applied(result) => match result {
+                .Err(message) => assert message.contains("Button-map read-back verification failed")
+                .Ok(_) => assert false
+            }
+            _ => assert false
+        }
+        let mem = worker_test_memory(state, baseline)
+        assert mem.writes.len() == 1u64
+        assert mem.writes[0] == "write_keymap"
+    }
+}
+
+test "worker_apply_with_nothing_to_do_is_an_error" {
+    provide { m725.gui.MemoryDeviceIo, std.sys.Clock.Fixed } {
+        let baseline = worker_test_baseline()
+        let state = DeviceState.Memory(MemoryDevice.new(baseline))
+        let request = ApplyRequest {
+            settings: .None
+            keymap: .None
+            previous_keymap: baseline.keymap
+            macro_upload: .None
+        }
+        let events = process_command(mut state, .Apply(request))
+        match events[events.len() - 1u64] {
+            .Applied(result) => match result {
+                .Err(message) => assert message.contains("no changes")
+                .Ok(_) => assert false
+            }
+            _ => assert false
+        }
+        let mem = worker_test_memory(state, baseline)
+        assert mem.writes.len() == 0u64
+    }
+}
+
+test "worker_apply_survives_final_refresh_failure_and_fallback_snapshot_uses_targets" {
+    provide { m725.gui.MemoryDeviceIo, std.sys.Clock.Fixed } {
+        let baseline = worker_test_baseline()
+        let mem = MemoryDevice.new(baseline)
+        mem.fail_read_all_after_write = true
+        let state = DeviceState.Memory(mem)
+        let request = ApplyRequest {
+            settings: .Some(worker_test_settings_with_polling(.Hz1000))
+            keymap: .Some(worker_test_keymap_with_record3(0x130300u32))
+            previous_keymap: baseline.keymap
+            macro_upload: .None
+        }
+        let events = process_command(mut state, .Apply(request))
+        let applied_index = worker_test_applied_index(events)
+        let request2 = ApplyRequest {
+            settings: .Some(worker_test_settings_with_polling(.Hz1000))
+            keymap: .Some(worker_test_keymap_with_record3(0x130300u32))
+            previous_keymap: baseline.keymap
+            macro_upload: .None
+        }
+        let fallback = match events[applied_index] {
+            .Applied(result) => match result {
+                .Ok(report) => {
+                    assert report.settings_applied
+                    assert report.keymap_applied
+                    match report.snapshot { .None => (), _ => assert false }
+                    assert worker_test_has_text(report.warnings, "refreshing")
+                    snapshot_after_apply(baseline, request2, report)
+                }
+                .Err(_) => { assert false; baseline }
+            }
+            _ => { assert false; baseline }
+        }
+        match fallback.settings.polling() { .Some(.Hz1000) => (), _ => assert false }
+        assert (fallback.keymap.code(3) catch { _ => 0u32 }) == 0x130300u32
+        assert fallback.descriptor == baseline.descriptor
+
+        let request3 = ApplyRequest {
+            settings: .Some(worker_test_settings_with_polling(.Hz1000))
+            keymap: .Some(worker_test_keymap_with_record3(0x130300u32))
+            previous_keymap: baseline.keymap
+            macro_upload: .None
+        }
+        let with_snapshot = ApplyReport {
+            macro_uploaded: .None
+            settings_applied: false
+            keymap_applied: false
+            settings_verdict: .None
+            keymap_verdict: .None
+            snapshot: .Some(baseline)
+            warnings: []
+        }
+        assert snapshot_after_apply(baseline, request3, with_snapshot) == baseline
+    }
+}
+test "worker_apply_uploads_macros_before_settings_and_keymap" {
+    provide { m725.gui.MemoryDeviceIo, std.sys.Clock.Fixed } {
+        let baseline = worker_test_baseline()
+        let state = DeviceState.Memory(MemoryDevice.new(baseline))
+        let request = ApplyRequest {
+            settings: .Some(worker_test_settings_with_polling(.Hz1000))
+            keymap: .Some(worker_test_keymap_with_record3(0x700000u32))
+            previous_keymap: baseline.keymap
+            macro_upload: .Some(worker_test_payload(30u64, 0x15u8))
+        }
+        let events = process_command(mut state, .Apply(request))
+        let applied_index = worker_test_applied_index(events)
+        match events[applied_index] {
+            .Applied(result) => match result {
+                .Ok(report) => {
+                    match report.macro_uploaded { .Some(n) => assert n == 30u64, .None => assert false }
+                    assert report.settings_applied
+                    assert report.keymap_applied
+                    match report.keymap_verdict { .Some(.Exact) => (), _ => assert false }
+                }
+                .Err(_) => assert false
+            }
+            _ => assert false
+        }
+        let mem = worker_test_memory(state, baseline)
+        assert mem.writes.len() == 3u64
+        assert mem.writes[0] == "upload_macros"
+        assert mem.writes[1] == "write_settings"
+        assert mem.writes[2] == "write_keymap"
+        assert mem.macro_uploads.len() == 1u64
+        assert mem.macro_uploads[0].len() == 30u64
+        assert mem.macro_uploads[0][0] == 0x15u8
+        match mem.last_macro_payload { .Some(n) => assert n == 30u64, .None => assert false }
+    }
+}
+
+test "worker_apply_with_only_a_macro_upload_is_allowed" {
+    provide { m725.gui.MemoryDeviceIo, std.sys.Clock.Fixed } {
+        let baseline = worker_test_baseline()
+        let state = DeviceState.Memory(MemoryDevice.new(baseline))
+        let request = ApplyRequest {
+            settings: .None
+            keymap: .None
+            previous_keymap: baseline.keymap
+            macro_upload: .Some(worker_test_payload(24u64, 0xAAu8))
+        }
+        let events = process_command(mut state, .Apply(request))
+        let applied_index = worker_test_applied_index(events)
+        match events[applied_index] {
+            .Applied(result) => match result {
+                .Ok(report) => {
+                    match report.macro_uploaded { .Some(n) => assert n == 24u64, .None => assert false }
+                    assert !report.settings_applied
+                    assert !report.keymap_applied
+                    match report.settings_verdict { .None => (), _ => assert false }
+                    match report.keymap_verdict { .None => (), _ => assert false }
+                    match report.snapshot { .Some(snapshot) => assert snapshot == baseline, .None => assert false }
+                }
+                .Err(_) => assert false
+            }
+            _ => assert false
+        }
+        let mem = worker_test_memory(state, baseline)
+        assert mem.writes.len() == 1u64
+        assert mem.writes[0] == "upload_macros"
+        assert mem.macro_uploads.len() == 1u64
+        assert mem.macro_uploads[0].len() == 24u64
+        assert mem.macro_uploads[0][0] == 0xAAu8
+    }
+}
+
+test "worker_macro_upload_failure_aborts_before_settings_and_keymap" {
+    provide { m725.gui.MemoryDeviceIo, std.sys.Clock.Fixed } {
+        let baseline = worker_test_baseline()
+        let mem = MemoryDevice.new(baseline)
+        mem.fail_macro_upload = .Some(.Timeout)
+        let state = DeviceState.Memory(mem)
+        let request = ApplyRequest {
+            settings: .Some(worker_test_settings_with_polling(.Hz1000))
+            keymap: .Some(worker_test_keymap_with_record3(0x700000u32))
+            previous_keymap: baseline.keymap
+            macro_upload: .Some(worker_test_payload(30u64, 0x42u8))
+        }
+        let events = process_command(mut state, .Apply(request))
+        match events[2] {
+            .Applied(result) => match result {
+                .Err(message) => assert message.starts_with("Macro upload failed:")
+                .Ok(_) => assert false
+            }
+            _ => assert false
+        }
+        let mem = worker_test_memory(state, baseline)
+        assert mem.writes.len() == 1u64
+        assert mem.writes[0] == "upload_macros"
+        assert mem.macro_uploads.len() == 0u64
+    }
+}
+
+test "worker_apply_with_no_targets_is_refused_before_connecting" {
+    provide { m725.gui.MemoryDeviceIo, std.sys.Clock.Fixed } {
+        let baseline = worker_test_baseline()
+        let mem = MemoryDevice.new(baseline)
+        mem.fail_connect = .Some("must not connect".clone())
+        let state = DeviceState.Memory(mem)
+        let request = ApplyRequest {
+            settings: .None
+            keymap: .None
+            previous_keymap: baseline.keymap
+            macro_upload: .None
+        }
+        let events = process_command(mut state, .Apply(request))
+        assert events.len() == 2u64
+        match events[0] {
+            .Busy(text) => assert text == "Applying changes..."
+            _ => assert false
+        }
+        match events[1] {
+            .Applied(result) => match result {
+                .Err(message) => assert message == "no changes to apply"
+                .Ok(_) => assert false
+            }
+            _ => assert false
+        }
+        let mem = worker_test_memory(state, baseline)
+        assert mem.writes.len() == 0u64
+        assert mem.battery_calls == 0u64
+    }
+}

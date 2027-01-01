@@ -1,0 +1,9 @@
+Package {
+    name: "m725.cli"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "m725.protocol" }
+        Dep { name: "m725.device", allow_ffi: true }
+    ]
+}

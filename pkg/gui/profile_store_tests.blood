@@ -1,0 +1,567 @@
+namespace m725.gui
+
+// Profile store tests mirrored from crates/m725-gui/tests/profile_store.rs.
+
+priv const PROFILE_TEST_LIVE_SETTINGS: str = "00010402000100ff000000020200010007079001ff000001000e0e20030000ff01001f1f400600ff0001002f2f800c00ffff010050500019ff00ff000003030000000000000003030000000000030a030a0100000000"
+
+priv fn profile_baseline() -> m725.cli.Backup {
+    m725.cli.Backup.from_snapshot(m725.device.Snapshot {
+        settings: m725.protocol.SettingsBlock.from_bytes(m725.cli.fx_block86(PROFILE_TEST_LIVE_SETTINGS))
+        keymap: m725.cli.fx_keymap_read()
+        descriptor: m725.protocol.DescriptorBlock.from_bytes(m725.cli.fx_descriptor())
+    })
+}
+
+priv fn profile_dummy_entry() -> ProfileEntry {
+    ProfileEntry { path: "", name: "", stamp_key: .None, size_bytes: 0, readable: false, summary: "" }
+}
+
+priv fn profile_name_err(raw: str) -> str {
+    match (try validate_profile_name(raw)) {
+        .Ok(v) => "ok:${v}"
+        .Err(e) => e.message.clone()
+    }
+}
+
+priv fn profile_save_ok(dir: str, backup: m725.cli.Backup, name: str, secs: u64) -> ProfileEntry needs { std.sys.Fs } {
+    match (try save_profile(dir, backup, name, secs)) {
+        .Ok(v) => v
+        .Err(e) => { assert false; let _ = e; profile_dummy_entry() }
+    }
+}
+
+priv fn profile_save_err(dir: str, backup: m725.cli.Backup, name: str, secs: u64) -> str needs { std.sys.Fs } {
+    match (try save_profile(dir, backup, name, secs)) {
+        .Ok(_) => "ok"
+        .Err(e) => e.message.clone()
+    }
+}
+
+priv fn profile_list_ok(dir: str) -> Vec<ProfileEntry> needs { std.sys.Fs } {
+    match (try list_profiles(dir)) {
+        .Ok(v) => v
+        .Err(e) => { assert false; let _ = e; let empty: Vec<ProfileEntry> = []; empty }
+    }
+}
+
+priv fn profile_read_ok(path: str) -> (m725.cli.Backup, str) needs { std.sys.Fs } {
+    match (try read_profile(path)) {
+        .Ok(v) => v
+        .Err(e) => { assert false; let _ = e; (profile_baseline(), "") }
+    }
+}
+
+priv fn profile_read_err(path: str) -> str needs { std.sys.Fs } {
+    match (try read_profile(path)) {
+        .Ok(_) => "ok"
+        .Err(e) => e.message.clone()
+    }
+}
+
+priv fn profile_delete_err(path: str) -> str needs { std.sys.Fs } {
+    match (try delete_profile(path)) {
+        .Ok(_) => "ok"
+        .Err(e) => e.message.clone()
+    }
+}
+
+priv fn profile_rename_ok(path: str, name: str) -> (m725.cli.Backup, str) needs { std.sys.Fs } {
+    match (try rename_profile(path, name)) {
+        .Ok(v) => v
+        .Err(e) => { assert false; let _ = e; (profile_baseline(), "") }
+    }
+}
+
+priv fn profile_rename_err(path: str, name: str) -> str needs { std.sys.Fs } {
+    match (try rename_profile(path, name)) {
+        .Ok(_) => "ok"
+        .Err(e) => e.message.clone()
+    }
+}
+
+priv fn profile_copy_ok(dir: str, source: str, name: str, secs: u64) -> ProfileEntry needs { std.sys.Fs } {
+    match (try copy_profile(dir, source, name, secs)) {
+        .Ok(v) => v
+        .Err(e) => { assert false; let _ = e; profile_dummy_entry() }
+    }
+}
+
+priv fn profile_copy_err(dir: str, source: str, name: str, secs: u64) -> str needs { std.sys.Fs } {
+    match (try copy_profile(dir, source, name, secs)) {
+        .Ok(_) => "ok"
+        .Err(e) => e.message.clone()
+    }
+}
+
+priv fn profile_reset_ok(path: str) -> (m725.cli.Backup, str) needs { std.sys.Fs } {
+    match (try reset_profile_to_defaults(path)) {
+        .Ok(v) => v
+        .Err(e) => { assert false; let _ = e; (profile_baseline(), "") }
+    }
+}
+
+priv fn profile_reset_err(path: str) -> str needs { std.sys.Fs } {
+    match (try reset_profile_to_defaults(path)) {
+        .Ok(_) => "ok"
+        .Err(e) => e.message.clone()
+    }
+}
+
+priv fn profile_parse_ok(text: str) -> (m725.cli.Backup, str) {
+    match (try parse_exported_profile(text)) {
+        .Ok(v) => v
+        .Err(e) => { assert false; let _ = e; (profile_baseline(), "") }
+    }
+}
+
+priv fn profile_parse_err(text: str) -> str {
+    match (try parse_exported_profile(text)) {
+        .Ok(_) => "ok"
+        .Err(e) => e.message.clone()
+    }
+}
+
+priv fn profile_import_ok(dir: str, source: str, save_as: Option<str>, secs: u64) -> ProfileEntry needs { std.sys.Fs } {
+    match (try import_profile_file(dir, source, save_as, secs)) {
+        .Ok(v) => v
+        .Err(e) => { assert false; let _ = e; profile_dummy_entry() }
+    }
+}
+
+priv fn profile_import_err(dir: str, source: str, save_as: Option<str>, secs: u64) -> str needs { std.sys.Fs } {
+    match (try import_profile_file(dir, source, save_as, secs)) {
+        .Ok(_) => "ok"
+        .Err(e) => e.message.clone()
+    }
+}
+
+priv fn profile_export_err(path: str, backup: m725.cli.Backup, name: str, secs: u64) -> str needs { std.sys.Fs } {
+    match (try profile_write_export_file(path, backup, name, secs)) {
+        .Ok(_) => "ok"
+        .Err(e) => e.message.clone()
+    }
+}
+
+priv fn profile_export_ok(path: str, backup: m725.cli.Backup, name: str, secs: u64) -> () needs { std.sys.Fs } {
+    match (try profile_write_export_file(path, backup, name, secs)) {
+        .Ok(_) => {}
+        .Err(e) => { assert false; let _ = e; }
+    }
+}
+
+priv fn profile_write_text(path: str, text: str) needs { std.sys.Fs } {
+    std.sys.write_text(path, text) catch { _ => assert false }
+}
+
+priv fn profile_read_text(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch { _ => "" }
+}
+
+priv fn profile_preset_of(settings: m725.protocol.SettingsBlock, index: u64) -> m725.protocol.Preset {
+    match (try settings.preset(index)) {
+        .Ok(p) => p
+        .Err(_) => m725.protocol.Preset { enabled_raw: 0, dpi_encoded: 0, dpi: .None, second_raw: 0, rgb: [0, 0, 0] }
+    }
+}
+
+test "profile_validate_profile_name_trims_and_rejects_bad_input" {
+    assert validate_profile_name("  Gaming  ")? == "Gaming"
+    assert validate_profile_name(std.text.repeat("x", 40))? == std.text.repeat("x", 40)
+    assert profile_name_err("") != "ok"
+    assert profile_name_err("   ") != "ok"
+    assert profile_name_err(std.text.repeat("x", 41)) != "ok"
+    assert profile_name_err("Bad\nName") != "ok"
+    assert profile_name_err("Bad\tName") != "ok"
+    assert validate_profile_name("Préférence 2")? == "Préférence 2"
+    let bads = ["Bad<Name", "Bad>Name", "Bad:Name", "Bad\"Name", "Bad/Name", "Bad\\Name", "Bad|Name", "Bad?Name", "Bad#Name", "Bad%Name", "Bad&Name", "Bad*Name", "Bad=Name"]
+    for bad in bads {
+        let err = profile_name_err(bad)
+        assert err.contains("cannot contain")
+    }
+    assert validate_profile_name("Work (home) - v2.1!")? == "Work (home) - v2.1!"
+}
+
+test "profile_text_round_trips_and_stores_name_comment" {
+    let base = profile_baseline()
+    let text = profile_text(base, "Gaming")
+    let lines = std.text.lines(text)
+    assert lines[1] == "# profile: Gaming"
+    let parsed = m725.cli.Backup.from_text(text) catch { _ => { assert false; base } }
+    assert parsed == base
+    assert profile_name_from_text(text) == .Some("Gaming")
+    assert profile_name_from_text(m725.cli.Backup.to_text(base)) == .None
+}
+
+test "profile_profiles_dir_under_appends_profiles" {
+    assert profiles_dir_under("data") == std.path.join("data", "profiles")
+}
+
+test "profile_export_json_escapes_strings_and_stays_readable_utf8" {
+    let base = profile_baseline()
+    let name = "Line\nTab\tQuote\"Back\\slash\u{0001}Café"
+    let text = export_profile_json(base, name, 1_700_000_000)
+    assert text.contains("\\n")
+    assert text.contains("\\t")
+    assert text.contains("\\\"")
+    assert text.contains("\\\\")
+    assert text.contains("\\u0001")
+    let (parsed, parsed_name) = profile_parse_ok(text)
+    assert parsed == base
+    assert parsed_name == name
+
+    let text = export_profile_json(base, "Préférence 2", 1_700_000_000)
+    assert text.contains("\"Préférence 2\"")
+    assert profile_parse_ok(text).1 == "Préférence 2"
+
+    let exported = export_profile_json(base, "x", 1_700_000_000)
+    let escaped = std.text.replace(exported, "\"name\": \"x\"", "\"name\" : \"Caf\\u00e9 \\ud83d\\ude00\"")
+    let (escaped_backup, escaped_name) = profile_parse_ok(escaped)
+    assert escaped_backup == base
+    assert escaped_name == "Café 😀"
+
+    let backup_line = ""
+    for line in std.text.lines(exported) {
+        let trimmed = std.text.trim(line)
+        if std.text.starts_with(trimmed, "\"backup_v1\"") {
+            let rest = std.text.strip_prefix(trimmed, "\"backup_v1\": ") catch { _ => "" }
+            backup_line = std.text.strip_suffix(rest, ",") catch { _ => rest.clone() }
+        }
+    }
+    let compact = "{\"version\":1,\"format\":\"m725-control-profile\",\"backup_v1\":${backup_line}}"
+    let (compact_backup, compact_name) = profile_parse_ok(compact)
+    assert compact_backup == base
+    assert compact_name == ""
+}
+
+test "profile_export_file_stem_and_default_path_are_safe" {
+    assert export_file_stem("Gaming") == "Gaming"
+    assert export_file_stem("  My  Profile!! ") == "My-Profile"
+    assert export_file_stem("a/b\\c:d") == "a-b-c-d"
+    assert export_file_stem("Préférence 2") == "Préférence-2"
+    assert export_file_stem("???") == "profile"
+    assert export_file_stem("") == "profile"
+    assert export_file_stem("-dash-") == "dash"
+    assert std.text.char_count(export_file_stem(std.text.repeat("x", 100))) == 60
+    assert profile_default_export_path("data/profiles", "Gaming") == std.path.join(std.path.join("data", "exports"), "Gaming.json")
+    assert profile_default_export_path("profiles", "My Profile") == std.path.join("exports", "My-Profile.json")
+}
+
+test "profile_parse_exported_profile_rejects_bad_files" {
+    assert profile_parse_err("").contains("empty")
+    assert profile_parse_err("{\"format\":\"other\",\"version\":1}").contains("not an M725 Control profile export")
+    assert profile_parse_err("{\"format\":\"m725-control-profile\",\"version\":2}").contains("Unsupported profile export version 2")
+    assert profile_parse_err("{\"format\":\"m725-control-profile\"}").contains("version")
+    assert profile_parse_err("{\"format\":\"m725-control-profile\",\"version\":1}").contains("backup_v1")
+    assert profile_parse_err("{\"format\":\"m725-control-profile\",\"version\":1,\"backup_v1\":\"nope\"}").contains("exported backup is not valid")
+    assert profile_parse_err("{not json").contains("Not valid JSON")
+    assert profile_parse_err("{\"format\":\"m725-control-profile\",\"version\":1,\"name\":5}").contains("name")
+    assert profile_parse_err("random text").contains("Not a profile export")
+}
+
+test "profile_save_profile_writes_file_and_lists_newest_first" {
+    provide { std.sys.MemFs } {
+        let base = "/profile-test-order"
+        let dir = profiles_dir_under(base)
+        let backup = profile_baseline()
+        let work = profile_save_ok(dir, backup, "Work", 1_700_000_000)
+        let gaming = profile_save_ok(dir, backup, "Gaming", 1_700_000_100)
+        assert (std.path.file_name(work.path) catch { _ => "" }) == "profile-20231114-221320Z.txt"
+        assert (std.path.file_name(gaming.path) catch { _ => "" }) == "profile-20231114-221500Z.txt"
+        assert work.name == "Work"
+        assert gaming.name == "Gaming"
+        assert work.readable && gaming.readable
+        let entries = profile_list_ok(dir)
+        assert entries.len() == 2u64
+        assert entries[0].name == "Gaming"
+        assert entries[1].name == "Work"
+        assert entries[0].summary == "500 Hz · Dpi3 active · 5/5 stages enabled"
+        assert entries[0].size_bytes == gaming.size_bytes
+        assert entries[0].path == gaming.path
+        assert entries[1].path == work.path
+        let (read_backup, read_name) = profile_read_ok(gaming.path)
+        assert read_backup == backup
+        assert read_name == "Gaming"
+        let text = profile_read_text(work.path)
+        assert std.text.starts_with(text, "# m725-cli backup v1")
+        assert std.text.lines(text)[1] == "# profile: Work"
+    }
+}
+
+test "profile_save_profile_never_overwrites_same_second_saves" {
+    provide { std.sys.MemFs } {
+        let base = "/profile-test-collision"
+        let dir = profiles_dir_under(base)
+        let first_backup = profile_baseline()
+        let second_backup = profile_baseline()
+        second_backup.settings.set_polling(.Hz1000)
+        let first = profile_save_ok(dir, first_backup, "One", 1_700_000_000)
+        let second = profile_save_ok(dir, second_backup, "Two", 1_700_000_000)
+        assert first.path != second.path
+        assert (std.path.file_name(first.path) catch { _ => "" }) == "profile-20231114-221320Z.txt"
+        assert (std.path.file_name(second.path) catch { _ => "" }) == "profile-20231114-221320Z-1.txt"
+        let stored_first = profile_read_ok(first.path).0
+        let stored_second = profile_read_ok(second.path).0
+        assert stored_first.settings.polling() == .Some(m725.protocol.PollingRate.Hz500)
+        assert stored_second.settings.polling() == .Some(m725.protocol.PollingRate.Hz1000)
+        assert profile_list_ok(dir).len() == 2u64
+    }
+}
+
+test "profile_save_profile_rejects_duplicate_name_case_insensitively" {
+    provide { std.sys.MemFs } {
+        let base = "/profile-test-duplicate"
+        let dir = profiles_dir_under(base)
+        let backup = profile_baseline()
+        profile_save_ok(dir, backup, "Gaming", 1_700_000_000)
+        assert profile_save_err(dir, backup, "gaming", 1_700_000_100).contains("already exists")
+        assert profile_save_err(dir, backup, " Gaming ", 1_700_000_200).contains("already exists")
+        let dir_entries = std.sys.Fs.list(dir) catch { _ => { assert false; let none: Vec<std.sys.DirEntry> = []; none } }
+        assert dir_entries.len() == 1u64
+        assert dir_entries[0].name == "profile-20231114-221320Z.txt"
+    }
+}
+
+test "profile_list_profiles_flags_unreadable_files" {
+    provide { std.sys.MemFs } {
+        let base = "/profile-test-unreadable"
+        let dir = profiles_dir_under(base)
+        let backup = profile_baseline()
+        let gaming = profile_save_ok(dir, backup, "Gaming", 1_700_000_000)
+        let broken = std.path.join(dir, "profile-20231114-221500Z.txt")
+        profile_write_text(broken, "not a profile\n")
+        let legacy = std.path.join(dir, "profile-20231114-221000Z.txt")
+        profile_write_text(legacy, m725.cli.Backup.to_text(backup))
+        let entries = profile_list_ok(dir)
+        assert entries.len() == 3u64
+        assert entries[0].path == broken
+        assert !entries[0].readable
+        assert entries[0].name == "profile-20231114-221500Z"
+        assert std.text.starts_with(entries[0].summary, "Not a valid profile:")
+        assert entries[1].path == gaming.path
+        assert entries[1].readable
+        assert entries[1].name == "Gaming"
+        assert entries[2].path == legacy
+        assert entries[2].readable
+        assert entries[2].name == "profile-20231114-221000Z"
+        assert profile_read_err(broken).contains("invalid profile")
+    }
+}
+
+test "profile_delete_profile_removes_only_target" {
+    provide { std.sys.MemFs } {
+        let base = "/profile-test-delete"
+        let dir = profiles_dir_under(base)
+        let backup = profile_baseline()
+        let one = profile_save_ok(dir, backup, "One", 1_700_000_000)
+        let two = profile_save_ok(dir, backup, "Two", 1_700_000_100)
+        match (try delete_profile(one.path)) {
+            .Ok(_) => {}
+            .Err(e) => { assert false; let _ = e; }
+        }
+        assert !(std.sys.Fs.exists(one.path) catch { _ => true })
+        assert std.sys.Fs.exists(two.path) catch { _ => false }
+        let entries = profile_list_ok(dir)
+        assert entries.len() == 1u64
+        assert entries[0].name == "Two"
+        assert profile_delete_err(one.path).contains("could not delete profile")
+    }
+}
+
+test "profile_rename_profile_rewrites_name_in_place_and_refuses_duplicates" {
+    provide { std.sys.MemFs } {
+        let base = "/profile-test-rename"
+        let dir = profiles_dir_under(base)
+        let backup = profile_baseline()
+        let one = profile_save_ok(dir, backup, "Gaming", 1_700_000_000)
+        let two = profile_save_ok(dir, backup, "Work", 1_700_000_100)
+        let (renamed_backup, new_name) = profile_rename_ok(one.path, "  Home  ")
+        assert new_name == "Home"
+        assert renamed_backup == backup
+        assert (std.path.file_name(one.path) catch { _ => "" }) == "profile-20231114-221320Z.txt"
+        assert std.text.lines(profile_read_text(one.path))[1] == "# profile: Home"
+        let (read_backup, read_name) = profile_read_ok(one.path)
+        assert read_backup == backup
+        assert read_name == "Home"
+        let entries = profile_list_ok(dir)
+        assert entries.len() == 2u64
+        assert entries[0].name == "Work"
+        assert entries[1].name == "Home"
+        assert entries[1].path == one.path
+        assert profile_rename_err(one.path, "work").contains("already exists")
+        assert profile_read_ok(one.path).1 == "Home"
+        assert profile_rename_ok(one.path, "Home").1 == "Home"
+        assert profile_rename_ok(one.path, "HOME").1 == "HOME"
+        assert profile_read_ok(one.path).1 == "HOME"
+        assert profile_rename_err(one.path, "   ") != "ok"
+        assert profile_rename_err(one.path, "Bad/Name") != "ok"
+        assert profile_rename_err(one.path, "Bad:Name") != "ok"
+        assert profile_read_ok(one.path).1 == "HOME"
+        let broken = std.path.join(dir, "profile-20231114-233000Z.txt")
+        profile_write_text(broken, "not a profile\n")
+        assert profile_rename_err(broken, "Fixed").contains("invalid profile")
+        assert profile_read_text(broken) == "not a profile\n"
+        assert profile_read_ok(two.path).1 == "Work"
+    }
+}
+
+test "profile_copy_profile_duplicates_contents_under_a_new_name" {
+    provide { std.sys.MemFs } {
+        let base = "/profile-test-copy"
+        let dir = profiles_dir_under(base)
+        let custom = profile_baseline()
+        custom.settings.set_polling(.Hz1000)
+        let source = profile_save_ok(dir, custom, "Gaming", 1_700_000_000)
+        let copy = profile_copy_ok(dir, source.path, "Gaming copy", 1_700_000_100)
+        assert copy.name == "Gaming copy"
+        assert copy.path != source.path
+        assert copy.summary == source.summary
+        let (copy_backup, copy_name) = profile_read_ok(copy.path)
+        assert copy_backup == custom
+        assert copy_name == "Gaming copy"
+        let (source_backup, source_name) = profile_read_ok(source.path)
+        assert source_backup == custom
+        assert source_name == "Gaming"
+        let entries = profile_list_ok(dir)
+        assert entries.len() == 2u64
+        assert entries[0].name == "Gaming copy"
+        assert entries[1].name == "Gaming"
+        assert profile_copy_err(dir, source.path, "gaming copy", 1_700_000_200).contains("already exists")
+        assert profile_copy_err(dir, source.path, "Bad:Name", 1_700_000_200) != "ok"
+        assert profile_copy_err(dir, std.path.join(dir, "missing.txt"), "New", 1_700_000_200) != "ok"
+        assert profile_list_ok(dir).len() == 2u64
+    }
+}
+
+test "profile_reset_profile_to_defaults_rewrites_only_the_target" {
+    provide { std.sys.MemFs } {
+        let base = "/profile-test-reset"
+        let dir = profiles_dir_under(base)
+        let custom = profile_baseline()
+        custom.settings.set_polling(.Hz1000)
+        custom.settings.set_debounce(.Ms12)
+        custom.settings.set_active_preset(0) catch { _ => { assert false } }
+        for index in 0..m725.protocol.PRESET_COUNT {
+            custom.settings.set_preset_enabled(index, false) catch { _ => { assert false } }
+            custom.settings.set_preset_dpi(index, 1200) catch { _ => { assert false } }
+            custom.settings.set_preset_rgb(index, [10, 20, 30]) catch { _ => { assert false } }
+        }
+        custom.settings.set_sleep_minutes(m725.protocol.SleepField.BtLevel1, 10) catch { _ => { assert false } }
+        custom.settings.set_sleep_minutes(m725.protocol.SleepField.G24Level2, 15) catch { _ => { assert false } }
+        custom.keymap.set_code(0, 0x30CD00) catch { _ => { assert false } }
+        custom.keymap.set_code(8, 0x200004) catch { _ => { assert false } }
+        let target = profile_save_ok(dir, custom, "Tweaked", 1_700_000_000)
+        let other = profile_save_ok(dir, custom, "Other", 1_700_000_100)
+        let (reset, name) = profile_reset_ok(target.path)
+        assert name == "Tweaked"
+        assert reset == factory_default_backup(custom)
+        let s = reset.settings
+        assert s.active_preset_index() == 2u8
+        assert s.polling() == .Some(m725.protocol.PollingRate.Hz500)
+        assert s.debounce() == .Some(m725.protocol.Debounce.Ms8)
+        assert s.sleep_minutes(m725.protocol.SleepField.BtLevel1) == 3u8
+        assert s.sleep_minutes(m725.protocol.SleepField.BtLevel2) == 10u8
+        assert s.sleep_minutes(m725.protocol.SleepField.G24Level1) == 3u8
+        assert s.sleep_minutes(m725.protocol.SleepField.G24Level2) == 10u8
+        for index in 0..m725.protocol.PRESET_COUNT {
+            let preset = profile_preset_of(s, index)
+            assert preset.enabled_raw == 1u8
+            assert preset.dpi == .Some(DEFAULT_PRESET_DPIS[index])
+            assert preset.rgb == DEFAULT_PRESET_RGBS[index]
+        }
+        assert (reset.keymap.code(0) catch { _ => 0u32 }) == 0x100100
+        assert (reset.keymap.code(8) catch { _ => 0u32 }) == 0u32
+        for record in 0..m725.protocol.KEYMAP_RECORDS {
+            let expected = if record < 8 { DEFAULT_KEYMAP_CODES[record] } else { 0u32 }
+            assert (reset.keymap.code(record) catch { _ => 0u32 }) == expected
+        }
+        let (stored, stored_name) = profile_read_ok(target.path)
+        assert stored == reset
+        assert stored_name == "Tweaked"
+        let entries = profile_list_ok(dir)
+        assert entries.len() == 2u64
+        assert entries[0].name == "Other"
+        assert entries[1].path == target.path
+        assert entries[1].name == "Tweaked"
+        assert entries[1].summary == "500 Hz · Dpi3 active · 5/5 stages enabled"
+        assert profile_read_ok(other.path).0 == custom
+        let broken = std.path.join(dir, "profile-20231114-233000Z.txt")
+        profile_write_text(broken, "not a profile\n")
+        assert profile_reset_err(broken).contains("invalid profile")
+        assert profile_read_text(broken) == "not a profile\n"
+    }
+}
+
+test "profile_export_json_round_trips_and_import_saves_new_profiles" {
+    provide { std.sys.MemFs } {
+        let base = "/profile-test-export"
+        let dir = profiles_dir_under(base)
+        let backup = profile_baseline()
+        let out = std.path.join(std.path.join(base, "nested"), "Gaming.json")
+        profile_export_ok(out, backup, "Gaming", 1_700_000_000)
+        let text = profile_read_text(out)
+        assert text.contains("\"format\": \"m725-control-profile\"")
+        assert text.contains("\"version\": 1")
+        assert text.contains("\"name\": \"Gaming\"")
+        assert text.contains("\"exported\": \"2023-11-14 22:13:20 UTC\"")
+        assert text.contains("\"summary\": \"500 Hz · Dpi3 active · 5/5 stages enabled\"")
+        assert text.contains("\"backup_v1\": \"# m725-cli backup v1")
+        let (parsed, parsed_name) = profile_parse_ok(text)
+        assert parsed == backup
+        assert parsed_name == "Gaming"
+        let err = profile_export_err(out, backup, "Gaming", 1_700_000_000)
+        assert err.contains("already exists") && err.contains("Gaming.json")
+        assert profile_read_text(out) == text
+
+        let profiles = std.path.join(base, "profiles")
+        let imported = profile_import_ok(profiles, out, .None, 1_700_000_500)
+        assert imported.name == "Gaming"
+        assert imported.summary == "500 Hz · Dpi3 active · 5/5 stages enabled"
+        assert (std.path.file_name(imported.path) catch { _ => "" }) == "profile-20231114-222140Z.txt"
+        let (imported_backup, imported_name) = profile_read_ok(imported.path)
+        assert imported_backup == backup
+        assert imported_name == "Gaming"
+        assert profile_import_err(profiles, out, .None, 1_700_000_600).contains("already exists")
+        let renamed = profile_import_ok(profiles, out, .Some("  Imported  "), 1_700_000_700)
+        assert renamed.name == "Imported"
+        let (renamed_backup, renamed_name) = profile_read_ok(renamed.path)
+        assert renamed_backup == backup
+        assert renamed_name == "Imported"
+        assert profile_import_err(profiles, out, .Some("Bad/Name"), 1_700_000_800) != "ok"
+        assert profile_import_err(profiles, std.path.join(base, "missing.json"), .None, 1_700_000_800).contains("could not read profile file")
+        assert profile_list_ok(profiles).len() == 2u64
+    }
+}
+
+test "profile_import_accepts_plain_backup_and_profile_text" {
+    provide { std.sys.MemFs } {
+        let base = "/profile-test-import-text"
+        let backup = profile_baseline()
+        let incoming = std.path.join(base, "incoming")
+        std.sys.Fs.make_dir_all(incoming) catch { _ => assert false }
+        let profiles = std.path.join(base, "profiles")
+        let plain = std.path.join(incoming, "backup.txt")
+        profile_write_text(plain, m725.cli.Backup.to_text(backup))
+        assert profile_import_err(profiles, plain, .None, 1_700_000_000).contains("Save as")
+        let imported = profile_import_ok(profiles, plain, .Some("From Text"), 1_700_000_010)
+        assert imported.name == "From Text"
+        let (plain_backup, plain_name) = profile_read_ok(imported.path)
+        assert plain_backup == backup
+        assert plain_name == "From Text"
+        let legacy = std.path.join(incoming, "legacy.txt")
+        profile_write_text(legacy, profile_text(backup, "Legacy"))
+        let imported = profile_import_ok(profiles, legacy, .None, 1_700_000_020)
+        assert imported.name == "Legacy"
+        assert profile_list_ok(profiles).len() == 2u64
+    }
+}
+
+test "profile_failed_import_creates_no_folder" {
+    provide { std.sys.MemFs } {
+        let base = "/profile-test-bad-import"
+        let bad = std.path.join(base, "bad.json")
+        profile_write_text(bad, "{\"format\":\"other\"}")
+        let profiles = std.path.join(base, "profiles")
+        assert profile_import_err(profiles, bad, .None, 1_700_000_000) != "ok"
+        assert !(std.sys.Fs.exists(profiles) catch { _ => true })
+    }
+}

@@ -1,0 +1,95 @@
+namespace m725.device
+
+// Pure device-selection logic tests (no HID access).
+
+priv fn cand(vendor_id: u16, product_id: u16, interface_number: i32, usage_page: u16, usage: u16) -> DeviceCandidate {
+    DeviceCandidate { vendor_id, product_id, interface_number, usage_page, usage }
+}
+
+test "picks exact config collection on wired pid" {
+    let c = [
+        cand(0x320F, 0x226F, 1i32, 0xFF1C, 0x0092),
+        cand(0x320F, 0x226E, 2i32, 0xFFEF, 0x0001),
+        cand(0x320F, 0x226E, 1i32, 0xFF1C, 0x0092),
+        cand(0x320F, 0x226E, 0i32, 0x0001, 0x0002),
+        cand(0x1234, 0x226E, 1i32, 0xFF1C, 0x0092),
+    ]
+    assert choose_config_index(c) == .Some(2u64)
+}
+
+test "prefers exact usage match over interface only fallback" {
+    let c = [
+        cand(0x320F, 0x226E, 1i32, 0x0000, 0x0000),
+        cand(0x320F, 0x226E, 0i32, 0xFF1C, 0x0092),
+    ]
+    assert choose_config_index(c) == .Some(1u64)
+}
+
+test "falls back to interface 1 only when usage is unreported" {
+    let c = [
+        cand(0x320F, 0x226E, 0i32, 0x0001, 0x0002),
+        cand(0x320F, 0x226E, 1i32, 0x0000, 0x0000),
+    ]
+    assert choose_config_index(c) == .Some(1u64)
+
+    let c2 = [
+        cand(0x320F, 0x226E, 1i32, 0xFFEF, 0x0001),
+        cand(0x320F, 0x226E, 2i32, 0xFFEF, 0x0001),
+    ]
+    assert choose_config_index(c2) == .None
+}
+
+test "dongle pid is never selected" {
+    let c = [cand(0x320F, 0x226F, 1i32, 0xFF1C, 0x0092)]
+    assert choose_config_index(c) == .None
+}
+
+test "no candidates or no match returns none" {
+    let empty: Vec<DeviceCandidate> = []
+    assert choose_config_index(empty.view_of()) == .None
+    let c = [
+        cand(0x320F, 0x226E, 0i32, 0x0001, 0x0002),
+        cand(0x1111, 0x2222, 1i32, 0xFF1C, 0x0092),
+    ]
+    assert choose_config_index(c) == .None
+}
+
+test "receiver selector picks only the receiver config collection" {
+    let c = [
+        cand(0x320F, 0x226F, 0i32, 0xFF00, 0x0000),
+        cand(0x320F, 0x226F, 0i32, 0xFF01, 0x0000),
+        cand(0x320F, 0x226F, 1i32, 0xFF1C, 0x0092),
+        cand(0x320F, 0x226F, 0i32, 0x0001, 0x0002),
+        cand(0x320F, 0x226E, 1i32, 0xFF1C, 0x0092),
+    ]
+    assert choose_receiver_index(c) == .Some(2u64)
+    assert choose_config_index(c) == .Some(4u64)
+}
+
+test "receiver selector falls back to interface 1 only when usage unreported" {
+    let c = [
+        cand(0x320F, 0x226F, 0i32, 0xFF00, 0x0000),
+        cand(0x320F, 0x226F, 1i32, 0x0000, 0x0000),
+    ]
+    assert choose_receiver_index(c) == .Some(1u64)
+
+    let c2 = [
+        cand(0x320F, 0x226E, 1i32, 0xFF1C, 0x0092),
+        cand(0x320F, 0x226F, 1i32, 0xFFEF, 0x0001),
+    ]
+    assert choose_receiver_index(c2) == .None
+    let empty: Vec<DeviceCandidate> = []
+    assert choose_receiver_index(empty.view_of()) == .None
+}
+
+test "select config link auto prefers wired and respects explicit choice" {
+    assert select_config_link(LinkPreference.Auto, .Some(4u64), .Some(2u64)) == .Ok((4u64, LinkKind.Wired))
+    assert select_config_link(LinkPreference.Auto, .None, .Some(2u64)) == .Ok((2u64, LinkKind.Receiver))
+    assert select_config_link(LinkPreference.Auto, .None, .None) == .Err(.NoBatteryLink)
+    assert select_config_link(LinkPreference.Wired, .Some(4u64), .Some(2u64)) == .Ok((4u64, LinkKind.Wired))
+    assert select_config_link(LinkPreference.Receiver, .Some(4u64), .Some(2u64)) == .Ok((2u64, LinkKind.Receiver))
+    assert select_config_link(LinkPreference.Wired, .None, .Some(2u64)) == .Err(.NotFound { link: "wired", pid: 0x226E })
+    assert select_config_link(LinkPreference.Receiver, .Some(4u64), .None) == .Err(.NotFound { link: "2.4 GHz receiver", pid: 0x226F })
+    assert select_config_link(LinkPreference.Wired, .None, .None) == .Err(.NotFound { link: "wired", pid: 0x226E })
+    assert select_config_link(LinkPreference.Receiver, .None, .None) == .Err(.NotFound { link: "2.4 GHz receiver", pid: 0x226F })
+}

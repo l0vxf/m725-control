@@ -1,0 +1,805 @@
+namespace m725.device
+
+// OS-independent transaction session layer.
+//
+// Link wraps any Transport and implements the captured recipes from
+// PROTOCOL.md section 3 with the error handling recommended in section 6:
+// validate every reply header, retry timeouts/mismatches up to 3 attempts,
+// abort immediately on a non-zero status byte, and never send op02 after a
+// failed write chunk.
+//
+// Before anything is sent, every outgoing report is re-validated by
+// m725.protocol.parse_request and must have an (opcode, len, offset) shape
+// that was observed on the wire.
+
+/// Default wait for one wired reply, in milliseconds (PROTOCOL.md section 6).
+pub const DEFAULT_TIMEOUT_MS: i32 = 1000
+/// Wait for one receiver reply, in milliseconds (static mode 2, GUESSED as a
+/// host timeout; PROTOCOL.md section 6).
+pub const RECEIVER_TIMEOUT_MS: i32 = 5000
+/// Pause between whole-operation wake retries while a receiver is waking.
+pub const WAKE_RETRY_PAUSE_MS: u64 = 500
+/// Default deadline for waiting on a sleeping wireless mouse to wake.
+pub const DEFAULT_WAKE_TIMEOUT_SECS: u64 = 30
+/// Default number of attempts per request (initial try + 2 retries).
+pub const DEFAULT_MAX_ATTEMPTS: u64 = 3
+/// Pause between key-map write steps; mirrors the captured app, which left
+/// 25-40 ms between a reply and the next request. Whether this delay is
+/// strictly required was not isolated (live writes with it succeeded).
+priv const KEYMAP_WRITE_GAP_MS: u64 = 40
+
+/// Errors reported by a Transport implementation.
+@derive(Eq, Show)
+pub enum TransportError {
+    /// No input report arrived within the timeout.
+    Timeout
+    /// The HID backend failed (disconnected device, short report, ...).
+    Io(str)
+}
+
+pub fn TransportError.message(e: TransportError) -> str {
+    match e {
+        .Timeout => "transport timed out"
+        .Io(msg) => "transport I/O error: ${msg}"
+    }
+}
+
+/// In-memory transport script used by tests and offline tools.
+pub struct ScriptedTransport {
+    pub replies: Vec<Result<[u8; 64], TransportError>>
+    pub writes: Vec<[u8; 64]>
+    pub timeouts: Vec<i32>
+    pub write_error: Option<TransportError>
+}
+
+pub fn ScriptedTransport.new() -> ScriptedTransport {
+    ScriptedTransport { replies: [], writes: [], timeouts: [], write_error: .None }
+}
+
+pub fn ScriptedTransport.reply(move t: ScriptedTransport, rsp: [u8; 64]) -> ScriptedTransport {
+    t.replies.push(.Ok(rsp))
+    t
+}
+
+pub fn ScriptedTransport.fail_read(move t: ScriptedTransport, e: TransportError) -> ScriptedTransport {
+    t.replies.push(.Err(e.clone()))
+    t
+}
+
+/// Per-link transport state owned by a session Link.
+pub enum TransportState {
+    Hid { handle: u64, path: str }
+    Scripted(ScriptedTransport)
+}
+
+/// Minimal byte-level HID transport: one 64-byte report per direction.
+///
+/// Implementations are Blood layers: `ScriptedIo` (pure, VM-testable) and
+/// `HidIo` (Win32 HID FFI). The layer receives the link's state explicitly.
+pub service Transport {
+    fn write_report(mut state: TransportState, report: [u8; 64]) -> () fails { TransportError }
+    fn read_report(mut state: TransportState, timeout_ms: i32) -> [u8; 64] fails { TransportError }
+    fn close(mut state: TransportState) -> ()
+}
+
+priv fn scripted_do_write(mut t: ScriptedTransport, report: [u8; 64]) -> Result<(), TransportError> {
+    if t.write_error is .Some(_) {
+        let err = t.write_error.clone() ?? .Timeout
+        t.write_error = .None
+        return .Err(err)
+    }
+    t.writes.push(report)
+    .Ok(())
+}
+
+priv fn scripted_do_read(mut t: ScriptedTransport, timeout_ms: i32) -> Result<[u8; 64], TransportError> {
+    t.timeouts.push(timeout_ms)
+    if t.replies.len() == 0u64 {
+        return .Err(.Io("script ran out of queued reads"))
+    }
+    let item = t.replies[0].clone()
+    let _ = t.replies.remove(0u64) ?? item.clone()
+    match item {
+        .Ok(rsp) => .Ok(rsp)
+        .Err(err) => .Err(err)
+    }
+}
+
+/// Scripted transport layer: records writes/timeouts and replays queued replies.
+pub layer ScriptedIo: Transport {
+    fn write_report(mut state: TransportState, report: [u8; 64]) -> () fails { TransportError } {
+        match move state {
+            .Scripted(t) => {
+                let outcome = scripted_do_write(mut t, report)
+                state = .Scripted(t)
+                match outcome {
+                    .Ok(()) => ()
+                    .Err(err) => fail err
+                }
+            }
+            .Hid { handle, path } => {
+                state = .Hid { handle, path }
+                fail .Io("scripted transport layer received a HID link")
+            }
+        }
+    }
+    fn read_report(mut state: TransportState, timeout_ms: i32) -> [u8; 64] fails { TransportError } {
+        match move state {
+            .Scripted(t) => {
+                let outcome = scripted_do_read(mut t, timeout_ms)
+                state = .Scripted(t)
+                match outcome {
+                    .Ok(reply) => reply
+                    .Err(err) => fail err
+                }
+            }
+            .Hid { handle, path } => {
+                state = .Hid { handle, path }
+                fail .Io("scripted transport layer received a HID link")
+            }
+        }
+    }
+    fn close(mut state: TransportState) -> () {
+        match state {
+            .Scripted(_) => ()
+            .Hid { .. } => ()
+        }
+    }
+}
+
+/// Conversion into the transport state owned by a Link.
+pub trait IntoTransportState {
+    fn into_state(move t: Self) -> TransportState
+}
+
+impl IntoTransportState for ScriptedTransport {
+    fn into_state(move t: ScriptedTransport) -> TransportState {
+        .Scripted(t)
+    }
+}
+
+/// Which configuration collection the transport was opened on.
+@derive(Copy, Eq, Show)
+pub enum LinkKind {
+    /// Wired PID 0x226E: battery read is the op1A poll alone.
+    Wired
+    /// 2.4 GHz receiver PID 0x226F: every battery read is preceded by the
+    /// captured opAA wake handshake (reply byte 8 == 0xFF when awake).
+    Receiver
+}
+
+pub fn LinkKind.label(k: LinkKind) -> str {
+    match k {
+        .Wired => "wired (PID 0x226E)"
+        .Receiver => "2.4 GHz receiver (PID 0x226F)"
+    }
+}
+
+/// True when the captured traffic for this link sends opAA before a poll.
+pub fn LinkKind.requires_handshake(k: LinkKind) -> bool {
+    match k {
+        .Wired => false
+        .Receiver => true
+    }
+}
+
+/// Protocol transfer mode (chunk layout and allowlist) for this link.
+pub fn LinkKind.transfer_mode(k: LinkKind) -> m725.protocol.TransferMode {
+    match k {
+        .Wired => .Wired
+        .Receiver => .Receiver
+    }
+}
+
+/// Errors from a session transaction or recipe.
+@derive(Eq, Show)
+pub enum SessionError {
+    /// Outgoing report failed structural validation (bug or corruption).
+    InvalidRequest(m725.protocol.ProtocolError)
+    /// (opcode, len, offset) was never observed on the wire; refused unsent.
+    UnsupportedShape { opcode: u8, len: u8, offset: u16 }
+    /// Every attempt timed out (or the last attempt did).
+    Timeout
+    /// Reply byte 7 was non-zero. Treated as failure (exact codes GUESSED).
+    DeviceStatus { status: u8 }
+    /// Reply bytes 1..6 did not echo the request header.
+    HeaderMismatch { byte: u64, expected: u8, actual: u8 }
+    /// Reply byte 0 was not the report ID 0x04.
+    BadReplyId { actual: u8 }
+    /// HID backend I/O failure.
+    TransportIo(str)
+    /// Reply payload did not have the length the recipe requires.
+    ShortReply { expected: u64, actual: u64 }
+    /// Receiver opAA handshake reply byte 8 was not 0xFF (mouse asleep).
+    HandshakeRejected { reply: u8 }
+    /// op1A battery reply data could not be decoded.
+    Battery(m725.protocol.BatteryDecodeError)
+    /// op15 macro payload cannot be chunked for this link (empty list, wired
+    /// payload over 56 bytes, ...). Refused before any packet is sent.
+    Macro(m725.protocol.MacroChunkError)
+}
+
+pub fn SessionError.message(e: SessionError) -> str {
+    match e {
+        .InvalidRequest(err) => "refusing to send an invalid request: ${err}"
+        .UnsupportedShape { opcode, len, offset } => "refusing to send an uncaptured request shape: opcode 0x${m725.protocol.hex2(opcode)}, len ${len}, offset ${offset}"
+        .Timeout => "timed out waiting for a matching device reply"
+        .DeviceStatus { status } => "device reported failure status 0x${m725.protocol.hex2(status)}"
+        .HeaderMismatch { byte, expected, actual } => "reply header mismatch at byte ${byte}: expected 0x${m725.protocol.hex2(expected)}, got 0x${m725.protocol.hex2(actual)}"
+        .BadReplyId { actual } => "reply has unexpected report ID 0x${m725.protocol.hex2(actual)}"
+        .TransportIo(msg) => "transport I/O error: ${msg}"
+        .ShortReply { expected, actual } => "reply payload length mismatch: expected ${expected} bytes, got ${actual}"
+        .HandshakeRejected { reply } => "receiver wake handshake not ready: reply byte 8 was 0x${m725.protocol.hex2(reply)}, expected 0xFF (wireless mouse may be asleep)"
+        .Battery(err) => "invalid battery reply: ${err.message()}"
+        .Macro(err) => "macro upload refused: ${err.message()}"
+    }
+}
+
+/// One decoded read of all three blocks (see Link.read_all).
+@derive(Copy, Eq)
+pub struct Snapshot {
+    pub settings: m725.protocol.SettingsBlock
+    pub keymap: m725.protocol.KeyMapBlock
+    pub descriptor: m725.protocol.DescriptorBlock
+}
+
+/// Transaction session over a byte transport.
+pub struct Link {
+    transport: TransportState
+    kind: LinkKind
+    timeout_ms: i32
+    max_attempts: u64
+}
+
+/// Wired link (PID 0x226E, 1000 ms reply timeout).
+pub fn Link.new<T: IntoTransportState>(move transport: T) -> Link {
+    Link.for_link(move transport, .Wired)
+}
+
+/// Link opened for kind: wired uses the 1000 ms timeout, receiver uses
+/// the 5000 ms receiver timeout (GUESSED, PROTOCOL.md section 6).
+pub fn Link.for_link<T: IntoTransportState>(move transport: T, kind: LinkKind) -> Link {
+    let timeout_ms = match kind {
+        .Wired => DEFAULT_TIMEOUT_MS
+        .Receiver => RECEIVER_TIMEOUT_MS
+    }
+    Link { transport: transport.into_state(), kind, timeout_ms, max_attempts: DEFAULT_MAX_ATTEMPTS }
+}
+
+/// Which physical link this session was opened on.
+pub fn Link.kind(l: Link) -> LinkKind {
+    l.kind
+}
+
+pub fn Link.with_timeout(move l: Link, timeout_ms: i32) -> Link {
+    l.timeout_ms = timeout_ms
+    l
+}
+
+pub fn Link.with_max_attempts(move l: Link, max_attempts: u64) -> Link {
+    l.max_attempts = max_attempts
+    l
+}
+
+pub fn Link.timeout_ms(l: Link) -> i32 {
+    l.timeout_ms
+}
+
+pub fn Link.max_attempts(l: Link) -> u64 {
+    l.max_attempts
+}
+
+pub fn Link.transport(l: Link) -> view TransportState {
+    l.transport
+}
+
+/// Recorded writes for a scripted link (empty for HID links).
+pub fn Link.scripted_writes(l: Link) -> Vec<[u8; 64]> {
+    match l.transport {
+        .Scripted(t) => t.writes.clone()
+        .Hid { .. } => []
+    }
+}
+
+/// Recorded read timeouts for a scripted link (empty for HID links).
+pub fn Link.scripted_timeouts(l: Link) -> Vec<i32> {
+    match l.transport {
+        .Scripted(t) => t.timeouts.clone()
+        .Hid { .. } => []
+    }
+}
+
+/// Number of unconsumed scripted replies (0 for HID links).
+pub fn Link.scripted_pending_reads(l: Link) -> u64 {
+    match l.transport {
+        .Scripted(t) => t.replies.len()
+        .Hid { .. } => 0u64
+    }
+}
+
+/// Release the underlying transport (closes a real HID handle; no-op for scripted).
+pub fn Link.close(move l: Link) -> () needs { Transport } {
+    let state = l.transport
+    Transport.close(mut state)
+}
+
+priv fn sleep_ms(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+}
+
+/// Send one request and wait for its matching, header-validated reply.
+///
+/// The request is validated and shape-checked for this link's transfer
+/// mode before any I/O. A non-zero reply status byte (byte 7) aborts
+/// immediately without retry. Timeouts, unexpected report IDs and header
+/// mismatches are retried up to max_attempts; the last such error is
+/// returned when all attempts fail. Backend I/O errors abort immediately.
+priv fn Link.exchange_raw(mut l: Link, request: [u8; 64]) -> [u8; 64] needs { Transport } fails { SessionError } {
+    let parsed = match (try m725.protocol.parse_request(request)) {
+        .Ok(p) => p
+        .Err(err) => fail .InvalidRequest(err)
+    }
+    if !m725.protocol.is_captured_shape(l.kind.transfer_mode(), parsed.opcode, parsed.len, parsed.offset) {
+        fail .UnsupportedShape { opcode: parsed.opcode, len: parsed.len, offset: parsed.offset }
+    }
+
+    let last: Option<SessionError> = .None
+    let attempt: u64 = 0
+    while attempt < l.max_attempts {
+        attempt = attempt + 1
+        let wr = try Transport.write_report(mut l.transport, request)
+        match wr {
+            .Ok(()) => {}
+            .Err(.Timeout) => {
+                last = .Some(.Timeout)
+                continue
+            }
+            .Err(.Io(msg)) => fail .TransportIo(msg)
+        }
+        let rd = try Transport.read_report(mut l.transport, l.timeout_ms)
+        match rd {
+            .Ok(reply) => {
+                let vr = try m725.protocol.validate_reply(request, reply)
+                match vr {
+                    .Ok(_) => return reply
+                    .Err(.DeviceStatus { status }) => fail .DeviceStatus { status }
+                    .Err(.BadReportId { actual }) => last = .Some(.BadReplyId { actual })
+                    .Err(.HeaderMismatch { byte, expected, actual }) => {
+                        last = .Some(.HeaderMismatch { byte, expected, actual })
+                    }
+                }
+            }
+            .Err(.Timeout) => last = .Some(.Timeout)
+            .Err(.Io(msg)) => fail .TransportIo(msg)
+        }
+    }
+    match last {
+        .Some(err) => fail err
+        .None => fail .Timeout
+    }
+}
+
+/// Send one request and wait for its matching reply; return the reply data
+/// (reply[8 .. 8+len]).
+pub fn Link.transact(mut l: Link, request: [u8; 64]) -> Vec<u8> needs { Transport } fails { SessionError } {
+    let reply = l.exchange_raw(request)?
+    let len = if request[4] > 56 { 56u8 } else { request[4] }
+    let out: Vec<u8> = []
+    for i in 0..len.to_u64() {
+        out.push(reply[8 + i])
+    }
+    out
+}
+
+priv fn Link.checked_data(mut l: Link, request: [u8; 64], expected: u64) -> Vec<u8> needs { Transport } fails { SessionError } {
+    let data = l.transact(request)?
+    if data.len() != expected {
+        fail .ShortReply { expected, actual: data.len() }
+    }
+    data
+}
+
+priv fn Link.read_descriptor_chunks_receiver(mut l: Link) -> m725.protocol.DescriptorBlock needs { Transport } fails { SessionError } {
+    let reqs = m725.protocol.read_descriptor_for(.Receiver)
+    let d1 = l.checked_data(reqs[0], 24)?
+    let d2 = l.checked_data(reqs[1], 10)?
+    let block = [0u8; 34]
+    for i in 0..24 {
+        block[i] = d1[i]
+    }
+    for i in 0..10 {
+        block[24 + i] = d2[i]
+    }
+    m725.protocol.DescriptorBlock.from_bytes(block)
+}
+
+priv fn Link.read_settings_chunks_receiver(mut l: Link) -> m725.protocol.SettingsBlock needs { Transport } fails { SessionError } {
+    let reqs = m725.protocol.read_settings_chunks_for(.Receiver)
+    let d1 = l.checked_data(reqs[0], 1)?
+    let d2 = l.checked_data(reqs[1], 24)?
+    let d3 = l.checked_data(reqs[2], 24)?
+    let d4 = l.checked_data(reqs[3], 24)?
+    let d5 = l.checked_data(reqs[4], 14)?
+    let block = [0u8; 86]
+    block[0] = d1[0]
+    // Mirrors the Rust implementation: block[0] is first set from d1[0],
+    // then the 24-byte chunk at offset 0 (d2) overwrites it.
+    for i in 0..24 {
+        block[i] = d2[i]
+        block[24 + i] = d3[i]
+        block[48 + i] = d4[i]
+    }
+    for i in 0..14 {
+        block[72 + i] = d5[i]
+    }
+    m725.protocol.SettingsBlock.from_bytes(block)
+}
+
+priv fn Link.read_keymap_chunks_receiver(mut l: Link) -> m725.protocol.KeyMapBlock needs { Transport } fails { SessionError } {
+    let reqs = m725.protocol.read_keymap_chunks_for(.Receiver)
+    let d1 = l.checked_data(reqs[0], 24)?
+    let d2 = l.checked_data(reqs[1], 24)?
+    let d3 = l.checked_data(reqs[2], 24)?
+    let d4 = l.checked_data(reqs[3], 24)?
+    let d5 = l.checked_data(reqs[4], 24)?
+    let d6 = l.checked_data(reqs[5], 6)?
+    let block = [0u8; 126]
+    for i in 0..24 {
+        block[i] = d1[i]
+        block[24 + i] = d2[i]
+        block[48 + i] = d3[i]
+        block[72 + i] = d4[i]
+        block[96 + i] = d5[i]
+    }
+    for i in 0..6 {
+        block[120 + i] = d6[i]
+    }
+    m725.protocol.KeyMapBlock.from_bytes(block)
+}
+
+priv fn Link.handshake_step(mut l: Link, gap_ms: u64) -> () needs { std.sys.Clock, Transport } fails { SessionError } {
+    l.handshake()?
+    sleep_ms(gap_ms)
+}
+
+priv fn Link.request_step(mut l: Link, request: [u8; 64], gap_ms: u64) -> () needs { std.sys.Clock, Transport } fails { SessionError } {
+    l.transact(request)?
+    sleep_ms(gap_ms)
+}
+
+/// op03 read of the 34-byte descriptor block.
+///
+/// Wired sends one 34 @ 0 request. Receiver sends opAA, then the
+/// captured mode-2 chunks 24 @ 0, 10 @ 24.
+pub fn Link.read_descriptor(mut l: Link) -> m725.protocol.DescriptorBlock needs { Transport } fails { SessionError } {
+    match l.kind {
+        .Wired => {
+            let data = l.checked_data(m725.protocol.read_descriptor(), 34)?
+            let block = [0u8; 34]
+            for i in 0..34 {
+                block[i] = data[i]
+            }
+            m725.protocol.DescriptorBlock.from_bytes(block)
+        }
+        .Receiver => {
+            l.handshake()?
+            l.read_descriptor_chunks_receiver()?
+        }
+    }
+}
+
+/// op05 read of the 86-byte settings block.
+///
+/// Wired sends chunks 1@0, 56@0, 30@56. Receiver sends opAA, then
+/// the captured mode-2 chunks 1@0, 24@0, 24@24, 24@48, 14@72.
+pub fn Link.read_settings(mut l: Link) -> m725.protocol.SettingsBlock needs { Transport } fails { SessionError } {
+    match l.kind {
+        .Wired => {
+            let reqs = m725.protocol.read_settings_chunks()
+            let d1 = l.checked_data(reqs[0], 1)?
+            let d2 = l.checked_data(reqs[1], 56)?
+            let d3 = l.checked_data(reqs[2], 30)?
+            let block = [0u8; 86]
+            block[0] = d1[0]
+            for i in 0..56 {
+                block[i] = d2[i]
+            }
+            for i in 0..30 {
+                block[56 + i] = d3[i]
+            }
+            m725.protocol.SettingsBlock.from_bytes(block)
+        }
+        .Receiver => {
+            l.handshake()?
+            l.read_settings_chunks_receiver()?
+        }
+    }
+}
+
+/// op01 -> op07 chunks -> op02.
+///
+/// Wired sends op07 56@0, 56@56, 14@112. Receiver sends opAA,
+/// op01, op07 24@0, 24@24, 24@48, 24@72, 24@96, 6@120, op02.
+/// On a failed chunk the sequence is aborted immediately and op02 is not
+/// sent (PROTOCOL.md section 6).
+pub fn Link.read_keymap(mut l: Link) -> m725.protocol.KeyMapBlock needs { Transport } fails { SessionError } {
+    match l.kind {
+        .Wired => {
+            let reqs = m725.protocol.read_keymap_chunks()
+            l.transact(m725.protocol.begin())?
+            let d1 = l.checked_data(reqs[0], 56)?
+            let d2 = l.checked_data(reqs[1], 56)?
+            let d3 = l.checked_data(reqs[2], 14)?
+            l.transact(m725.protocol.end())?
+            let block = [0u8; 126]
+            for i in 0..56 {
+                block[i] = d1[i]
+                block[56 + i] = d2[i]
+            }
+            for i in 0..14 {
+                block[112 + i] = d3[i]
+            }
+            m725.protocol.KeyMapBlock.from_bytes(block)
+        }
+        .Receiver => {
+            l.handshake()?
+            l.transact(m725.protocol.begin())?
+            let keymap = l.read_keymap_chunks_receiver()?
+            l.transact(m725.protocol.end())?
+            keymap
+        }
+    }
+}
+
+/// Full read sequence exactly as captured at app launch / page refresh.
+///
+/// Wired: op01, op03 (34 B), op07 x3 (126 B), op02, op05 x3
+/// (86 B). Receiver: opAA, op01, op03 24+10, op07 24x5+6, op02,
+/// opAA, op05 1+24+24+24+14.
+pub fn Link.read_all(mut l: Link) -> Snapshot needs { Transport } fails { SessionError } {
+    match l.kind {
+        .Wired => {
+            l.transact(m725.protocol.begin())?
+            let descriptor = l.read_descriptor()?
+            let reqs = m725.protocol.read_keymap_chunks()
+            let d1 = l.checked_data(reqs[0], 56)?
+            let d2 = l.checked_data(reqs[1], 56)?
+            let d3 = l.checked_data(reqs[2], 14)?
+            let km = [0u8; 126]
+            for i in 0..56 {
+                km[i] = d1[i]
+                km[56 + i] = d2[i]
+            }
+            for i in 0..14 {
+                km[112 + i] = d3[i]
+            }
+            let keymap = m725.protocol.KeyMapBlock.from_bytes(km)
+            l.transact(m725.protocol.end())?
+            let settings = l.read_settings()?
+            Snapshot { settings, keymap, descriptor }
+        }
+        .Receiver => {
+            l.handshake()?
+            l.transact(m725.protocol.begin())?
+            let descriptor = l.read_descriptor_chunks_receiver()?
+            let keymap = l.read_keymap_chunks_receiver()?
+            l.transact(m725.protocol.end())?
+            l.handshake()?
+            let settings = l.read_settings_chunks_receiver()?
+            Snapshot { settings, keymap, descriptor }
+        }
+    }
+}
+
+/// Write the 86-byte settings block.
+///
+/// Wired: op01, op06 56@0, op06 30@56, op02. Receiver:
+/// opAA, op01, opAA, op06 24@0, 24@24, 24@48, 14@72, opAA,
+/// op02 (captured in receiver_write_2g).
+///
+/// Uses SettingsBlock.write_bytes, i.e. applies the captured write
+/// template (03 03 at bytes 61-62 and 70-71) and preserves every other
+/// byte. The wire packets are zero-padded and checksummed over all 64
+/// bytes. On any failed chunk the sequence is aborted; op02 is not sent.
+pub fn Link.write_settings(mut l: Link, block: m725.protocol.SettingsBlock) -> () needs { Transport } fails { SessionError } {
+    match l.kind {
+        .Wired => {
+            let chunks = m725.protocol.write_settings_chunks(block.write_bytes())
+            l.transact(m725.protocol.begin())?
+            l.transact(chunks[0])?
+            l.transact(chunks[1])?
+            l.transact(m725.protocol.end())?
+            ()
+        }
+        .Receiver => {
+            let chunks = m725.protocol.write_settings_chunks_for(block.write_bytes(), .Receiver)
+            l.handshake()?
+            l.transact(m725.protocol.begin())?
+            l.handshake()?
+            for i in 0..chunks.len() {
+                l.transact(chunks[i])?
+            }
+            l.handshake()?
+            l.transact(m725.protocol.end())?
+            ()
+        }
+    }
+}
+
+/// Write the 126-byte key map.
+///
+/// Wired replicates the captured 08_button_map save flow: op03 read
+/// x2, op01, op09 56@0, 56@56, 14@112, op02. Receiver sends
+/// opAA, op03 24+10, opAA, op03 24+10, opAA, op01, opAA,
+/// op09 24@0, 24@24, 24@48, 24@72, 24@96, 6@120, opAA, op02
+/// (captured in receiver_keymap_2g). On any failed step the sequence is
+/// aborted; op02 is not sent.
+///
+/// The captured app left 25-40 ms between a reply and the next request in
+/// this flow; we mirror that gap (40 ms) for both links. Whether the delay
+/// is strictly required was not isolated.
+pub fn Link.write_keymap(mut l: Link, block: m725.protocol.KeyMapBlock) -> () needs { std.sys.Clock, Transport } fails { SessionError } {
+    let gap = KEYMAP_WRITE_GAP_MS
+    match l.kind {
+        .Wired => {
+            let chunks = m725.protocol.write_keymap_chunks(block.bytes)
+            // The captured app reads the descriptor twice before every
+            // key-map write (frames 13753..13779).
+            l.read_descriptor()?
+            sleep_ms(gap)
+            l.read_descriptor()?
+            sleep_ms(gap)
+            l.transact(m725.protocol.begin())?
+            sleep_ms(gap)
+            l.transact(chunks[0])?
+            sleep_ms(gap)
+            l.transact(chunks[1])?
+            sleep_ms(gap)
+            l.transact(chunks[2])?
+            sleep_ms(gap)
+            l.transact(m725.protocol.end())?
+            sleep_ms(gap)
+        }
+        .Receiver => {
+            let chunks = m725.protocol.write_keymap_chunks_for(block.bytes, .Receiver)
+            let desc_chunks = m725.protocol.read_descriptor_for(.Receiver)
+            l.handshake_step(gap)?
+            l.request_step(desc_chunks[0], gap)?
+            l.request_step(desc_chunks[1], gap)?
+            l.handshake_step(gap)?
+            l.request_step(desc_chunks[0], gap)?
+            l.request_step(desc_chunks[1], gap)?
+            l.handshake_step(gap)?
+            l.request_step(m725.protocol.begin(), gap)?
+            l.handshake_step(gap)?
+            for i in 0..chunks.len() {
+                l.request_step(chunks[i], gap)?
+            }
+            l.handshake_step(gap)?
+            l.request_step(m725.protocol.end(), gap)?
+        }
+    }
+}
+
+/// Upload the whole stored macro list with op15 (PROTOCOL.md 5.5).
+///
+/// Receiver chunks are 24 bytes (m04, m08): opAA, op03 24@0 +
+/// 10@24, opAA, op01, opAA, op15 chunks, opAA, op02, with the
+/// same 40 ms inter-step gap as Link.write_keymap. Wired sends the
+/// single captured packet shape (28_btn_macro): op03 34 B, op01,
+/// op15 (at most 56 bytes), op02; larger payloads are refused for
+/// wired before any packet is sent because multi-packet wired chunking was
+/// never observed. On any failed step the sequence is aborted and op02
+/// is not sent.
+///
+/// This only uploads the list; assigning a macro also rewrites the key map
+/// with Link.write_keymap in the same session (see the GUI worker).
+pub fn Link.upload_macros(mut l: Link, payload: [u8]) -> () needs { std.sys.Clock, Transport } fails { SessionError } {
+    let chunks = match (try m725.protocol.write_macro_chunks_for(payload, l.kind.transfer_mode())) {
+        .Ok(c) => c
+        .Err(err) => fail .Macro(err)
+    }
+    let gap = KEYMAP_WRITE_GAP_MS
+    match l.kind {
+        .Wired => {
+            l.read_descriptor()?
+            sleep_ms(gap)
+            l.transact(m725.protocol.begin())?
+            sleep_ms(gap)
+            for i in 0..chunks.len() {
+                l.transact(chunks[i])?
+                sleep_ms(gap)
+            }
+            l.transact(m725.protocol.end())?
+            sleep_ms(gap)
+        }
+        .Receiver => {
+            l.handshake_step(gap)?
+            let desc_chunks = m725.protocol.read_descriptor_for(.Receiver)
+            l.request_step(desc_chunks[0], gap)?
+            l.request_step(desc_chunks[1], gap)?
+            l.handshake_step(gap)?
+            l.request_step(m725.protocol.begin(), gap)?
+            l.handshake_step(gap)?
+            for i in 0..chunks.len() {
+                l.request_step(chunks[i], gap)?
+            }
+            l.handshake_step(gap)?
+            l.request_step(m725.protocol.end(), gap)?
+        }
+    }
+}
+
+/// Send the captured receiver-only opAA wake handshake and require reply
+/// byte 8 to be 0xFF (captured awake value; 0x00 was captured while
+/// the receiver was asleep, see battery_A_wake_probe_2g.pcap).
+pub fn Link.handshake(mut l: Link) -> () needs { Transport } fails { SessionError } {
+    let reply = l.exchange_raw(m725.protocol.handshake())?
+    if reply[8] == 0xFF {
+        ()
+    } else {
+        fail .HandshakeRejected { reply: reply[8] }
+    }
+}
+
+/// op1A battery/status poll: returns battery percentage and power state.
+pub fn Link.poll(mut l: Link) -> [u8; 2] needs { Transport } fails { SessionError } {
+    let data = l.checked_data(m725.protocol.poll(), 2)?
+    [data[0], data[1]]
+}
+
+/// One battery read without the wake retry loop: receiver sends opAA
+/// then op1A; wired sends only op1A (as captured).
+pub fn Link.read_battery_once(mut l: Link, link: LinkKind) -> m725.protocol.BatteryReading needs { Transport } fails { SessionError } {
+    if link.requires_handshake() {
+        l.handshake()?
+    }
+    let data = l.poll()?
+    match (try m725.protocol.BatteryReading.decode(data)) {
+        .Ok(reading) => reading
+        .Err(err) => fail .Battery(err)
+    }
+}
+
+/// True when a failed operation over kind may be retried because a
+/// wireless mouse/receiver is asleep. Wired never retries; receiver retries
+/// only the captured asleep-handshake rejection and reply timeouts.
+pub fn is_wake_retryable(kind: LinkKind, err: SessionError) -> bool {
+    if kind != .Receiver {
+        return false
+    }
+    match err {
+        .HandshakeRejected { .. } => true
+        .Timeout => true
+        _ => false
+    }
+}
+
+/// Retry one whole operation while kind can still wake before deadline_ns.
+///
+/// op is called at least once. When it fails with a wake-retryable error
+/// (see is_wake_retryable) and deadline_ns (a std.sys.Clock.now() reading)
+/// has not been reached, on_retry is called with the error, then the
+/// thread sleeps for pause_ms and op runs again. Any other error, or an
+/// expired deadline, returns immediately without sleeping.
+pub fn retry_while_waking<T>(
+    kind: LinkKind,
+    deadline_ns: u64,
+    pause_ms: u64,
+    on_retry: SessionError -> (),
+    op: () -> Result<T, SessionError>,
+) -> Result<T, SessionError> needs { std.sys.Clock } {
+    loop {
+        let result = op()
+        match result {
+            .Ok(value) => return .Ok(value)
+            .Err(err) => {
+                if !is_wake_retryable(kind, err) || std.sys.Clock.now() >= deadline_ns {
+                    return .Err(err)
+                }
+                on_retry(err)
+                sleep_ms(pause_ms)
+            }
+        }
+    }
+}

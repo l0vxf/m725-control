@@ -1,0 +1,792 @@
+namespace m725.gui
+
+// Headless device worker for the GUI.
+//
+// The UI thread never touches HID. It sends Commands over a channel to a
+// worker that owns a DeviceState and receives Events back. All decision logic
+// lives in run_command / process_command, which work against the DeviceIo
+// service: production provides the HID-backed layer, tests and the demo
+// provide the in-memory layer.
+
+/// A write the user requested by clicking Apply (or Restore/Load).
+@derive(Eq)
+pub struct ApplyRequest {
+    /// Settings target, or `None` when settings are unchanged.
+    pub settings: Option<m725.protocol.SettingsBlock>
+    /// Key-map target, or `None` when the key map should not be written.
+    pub keymap: Option<m725.protocol.KeyMapBlock>
+    /// The key-map block displayed before this write, used to recognize the
+    /// known stale-read-back behaviour.
+    pub previous_keymap: m725.protocol.KeyMapBlock
+    /// Whole macro-list `op15` payload, uploaded before settings and key map
+    /// in the same session. `None` when no macro upload is needed.
+    pub macro_upload: Option<Vec<u8>>
+}
+
+@derive(Eq)
+pub enum Command {
+    Refresh,
+    Apply(ApplyRequest),
+}
+
+/// Result of a successful apply, including honest read-back reporting.
+@derive(Eq)
+pub struct ApplyReport {
+    /// Payload size in bytes when a macro-list upload succeeded this apply.
+    /// No read-back exists, so only "packets echoed" is claimed.
+    pub macro_uploaded: Option<u64>
+    pub settings_applied: bool
+    pub keymap_applied: bool
+    pub settings_verdict: Option<m725.cli.ReadbackVerdict>
+    pub keymap_verdict: Option<m725.cli.KeymapReadbackVerdict>
+    /// Refreshed device view, with the key map replaced by what was written
+    /// when a key-map write occurred (stale `op07` read-back must not undo it).
+    /// `None` when the writes succeeded but the final refresh failed.
+    pub snapshot: Option<m725.device.Snapshot>
+    pub warnings: Vec<str>
+}
+
+@derive(Eq)
+pub enum Event {
+    Busy(str),
+    /// Which link the freshly opened session is using (`Wired` or `Receiver`).
+    Link(m725.device.LinkKind),
+    /// Battery poll result; `Err` carries the reason the chip shows as unavailable.
+    Battery(Result<m725.protocol.BatteryReading, str>),
+    Refreshed(Result<m725.device.Snapshot, str>),
+    Applied(Result<ApplyReport, str>),
+}
+
+/// Per-source state owned by the worker. The HID layer uses Hid/HidLink;
+/// the in-memory layer (demo and worker tests) uses Memory.
+pub enum DeviceState {
+    Hid,
+    HidLink(m725.device.Link),
+    Memory(MemoryDevice),
+}
+
+/// In-memory device used by the demo source and by worker tests. It keeps
+/// the same failure knobs the scripted test sessions need while defaulting
+/// to a connected wired device with exact read-back.
+pub struct MemoryDevice {
+    pub snapshot: m725.device.Snapshot
+    pub link: m725.device.LinkKind
+    pub stale_keymap_readback: bool
+    pub keymap_readback_override: Option<m725.protocol.KeyMapBlock>
+    pub corrupt_settings_readback: bool
+    pub fail_connect: Option<str>
+    pub fail_read_all_after_write: bool
+    pub fail_macro_upload: Option<m725.device.SessionError>
+    pub macro_uploads: Vec<Vec<u8>>
+    pub read_all_failures: Vec<m725.device.SessionError>
+    pub wake_results: Vec<Result<(), m725.device.SessionError>>
+    pub battery: m725.protocol.BatteryReading
+    pub battery_failure: Option<m725.device.SessionError>
+    pub battery_calls: u64
+    pub read_all_calls: u64
+    pub wake_calls: u64
+    pub writes: Vec<str>
+    pub last_macro_payload: Option<u64>
+}
+
+pub fn MemoryDevice.new(snapshot: m725.device.Snapshot) -> MemoryDevice {
+    MemoryDevice {
+        snapshot,
+        link: .Wired,
+        stale_keymap_readback: false,
+        keymap_readback_override: .None,
+        corrupt_settings_readback: false,
+        fail_connect: .None,
+        fail_read_all_after_write: false,
+        fail_macro_upload: .None,
+        macro_uploads: [],
+        read_all_failures: [],
+        wake_results: [],
+        battery: m725.protocol.BatteryReading { percent: 98, power: .NotCharging },
+        battery_failure: .None,
+        battery_calls: 0,
+        read_all_calls: 0,
+        wake_calls: 0,
+        writes: [],
+        last_macro_payload: .None,
+    }
+}
+
+
+pub fn MemoryDevice.connect(mut d: MemoryDevice) -> Result<(), str> {
+        match d.fail_connect {
+            .Some(message) => .Err(message.clone()),
+            .None => .Ok(())
+        }
+    }
+
+pub fn MemoryDevice.kind(d: MemoryDevice) -> m725.device.LinkKind {
+        d.link
+    }
+
+pub fn MemoryDevice.wake(mut d: MemoryDevice) -> Result<(), m725.device.SessionError> {
+        d.wake_calls = d.wake_calls + 1u64
+        match (try d.wake_results.remove(0u64)) {
+            .Ok(result) => result
+            .Err(_) => .Ok(())
+        }
+    }
+pub fn MemoryDevice.read_all(mut d: MemoryDevice) -> Result<m725.device.Snapshot, m725.device.SessionError> {
+        d.read_all_calls = d.read_all_calls + 1u64
+        if d.fail_read_all_after_write && d.writes.len() > 0u64 {
+            return .Err(.TransportIo("device disconnected during refresh".clone()))
+        }
+        match (try d.read_all_failures.remove(0u64)) {
+            .Ok(err) => return .Err(err)
+            .Err(_) => ()
+        }
+        .Ok(d.snapshot)
+    }
+
+pub fn MemoryDevice.write_settings(mut d: MemoryDevice, block: m725.protocol.SettingsBlock) -> Result<(), m725.device.SessionError> {
+        d.writes.push("write_settings".clone())
+        d.snapshot.settings = block
+        if d.corrupt_settings_readback {
+            let bytes = block.bytes
+            bytes[12] = bytes[12] ^ 0x01
+            d.snapshot.settings = m725.protocol.SettingsBlock.from_bytes(bytes)
+        }
+        .Ok(())
+    }
+
+pub fn MemoryDevice.write_keymap(mut d: MemoryDevice, block: m725.protocol.KeyMapBlock) -> Result<(), m725.device.SessionError> {
+        d.writes.push("write_keymap".clone())
+        if !d.stale_keymap_readback {
+            d.snapshot.keymap = block
+        }
+        .Ok(())
+    }
+
+pub fn MemoryDevice.upload_macros(mut d: MemoryDevice, payload: [u8]) -> Result<(), m725.device.SessionError> {
+        d.writes.push("upload_macros".clone())
+        match d.fail_macro_upload {
+            .Some(err) => return .Err(err.clone()),
+            .None => ()
+        }
+        d.last_macro_payload = .Some(payload.len())
+        let copy: Vec<u8> = []
+        for b in payload {
+            copy.push(b)
+        }
+        d.macro_uploads.push(copy)
+        .Ok(())
+    }
+
+pub fn MemoryDevice.read_settings(d: MemoryDevice) -> Result<m725.protocol.SettingsBlock, m725.device.SessionError> {
+        .Ok(d.snapshot.settings)
+    }
+
+pub fn MemoryDevice.read_keymap(d: MemoryDevice) -> Result<m725.protocol.KeyMapBlock, m725.device.SessionError> {
+        match d.keymap_readback_override {
+            .Some(block) => .Ok(block),
+            .None => .Ok(d.snapshot.keymap)
+        }
+    }
+
+pub fn MemoryDevice.read_battery(mut d: MemoryDevice) -> Result<m725.protocol.BatteryReading, m725.device.SessionError> {
+        d.battery_calls = d.battery_calls + 1u64
+        match d.battery_failure {
+            .Some(err) => .Err(err.clone()),
+            .None => .Ok(d.battery)
+        }
+    }
+
+    pub fn MemoryDevice.close(d: MemoryDevice) -> () {
+        let _ = d
+    }
+
+/// Capability-bearing device operations used by the worker. Real hardware is
+/// provided by HidDeviceIo; the demo and tests provide MemoryDeviceIo.
+pub service DeviceIo {
+    fn connect(mut state: DeviceState) -> Result<(), str>
+    fn kind(state: DeviceState) -> m725.device.LinkKind
+    fn wake(mut state: DeviceState) -> Result<(), m725.device.SessionError>
+    fn read_all(mut state: DeviceState) -> Result<m725.device.Snapshot, m725.device.SessionError>
+    fn write_settings(mut state: DeviceState, block: m725.protocol.SettingsBlock) -> Result<(), m725.device.SessionError>
+    fn write_keymap(mut state: DeviceState, block: m725.protocol.KeyMapBlock) -> Result<(), m725.device.SessionError>
+    fn upload_macros(mut state: DeviceState, payload: [u8]) -> Result<(), m725.device.SessionError>
+    fn read_settings(mut state: DeviceState) -> Result<m725.protocol.SettingsBlock, m725.device.SessionError>
+    fn read_keymap(mut state: DeviceState) -> Result<m725.protocol.KeyMapBlock, m725.device.SessionError>
+    fn read_battery(mut state: DeviceState) -> Result<m725.protocol.BatteryReading, m725.device.SessionError>
+    fn close(mut state: DeviceState) -> ()
+}
+
+/// Production layer: opens the configuration collection and talks HID.
+pub layer HidDeviceIo: DeviceIo needs { m725.device.HidSetup, m725.device.Transport, std.sys.Clock } {
+    fn connect(mut state: DeviceState) -> Result<(), str> {
+        match move state {
+            .Hid => {
+                state = .Hid
+                match m725.device.open_config(.Auto) {
+                    .Ok((transport, kind)) => {
+                        state = .HidLink(m725.device.Link.for_link(transport, kind))
+                        .Ok(())
+                    }
+                    .Err(e) => .Err(e.message())
+                }
+            }
+            .HidLink(link) => {
+                state = .HidLink(link)
+                .Err("device session is already open".clone())
+            }
+            .Memory(m) => {
+                state = .Memory(m)
+                .Err("HID device layer received an in-memory state".clone())
+            }
+        }
+    }
+
+    fn kind(state: DeviceState) -> m725.device.LinkKind {
+        match state {
+            .HidLink(link) => link.kind(),
+            .Memory(m) => m.kind(),
+            .Hid => .Wired
+        }
+    }
+
+    fn wake(mut state: DeviceState) -> Result<(), m725.device.SessionError> {
+        match move state {
+            .HidLink(link) => {
+                let kind = link.kind()
+                let outcome = if kind.requires_handshake() {
+                    try link.handshake()
+                } else {
+                    .Ok(())
+                }
+                state = .HidLink(link)
+                outcome
+            }
+            other => {
+                state = other
+                .Err(.TransportIo("device is not connected".clone()))
+            }
+        }
+    }
+    fn read_all(mut state: DeviceState) -> Result<m725.device.Snapshot, m725.device.SessionError> {
+        match move state {
+            .HidLink(link) => {
+                let outcome = try link.read_all()
+                state = .HidLink(link)
+                outcome
+            }
+            other => {
+                state = other
+                .Err(.TransportIo("device is not connected".clone()))
+            }
+        }
+    }
+
+    fn write_settings(mut state: DeviceState, block: m725.protocol.SettingsBlock) -> Result<(), m725.device.SessionError> {
+        match move state {
+            .HidLink(link) => {
+                let outcome = try link.write_settings(block)
+                state = .HidLink(link)
+                outcome
+            }
+            other => {
+                state = other
+                .Err(.TransportIo("device is not connected".clone()))
+            }
+        }
+    }
+
+    fn write_keymap(mut state: DeviceState, block: m725.protocol.KeyMapBlock) -> Result<(), m725.device.SessionError> {
+        match move state {
+            .HidLink(link) => {
+                let outcome = try link.write_keymap(block)
+                state = .HidLink(link)
+                outcome
+            }
+            other => {
+                state = other
+                .Err(.TransportIo("device is not connected".clone()))
+            }
+        }
+    }
+
+    fn upload_macros(mut state: DeviceState, payload: [u8]) -> Result<(), m725.device.SessionError> {
+        match move state {
+            .HidLink(link) => {
+                let outcome = try link.upload_macros(payload)
+                state = .HidLink(link)
+                outcome
+            }
+            other => {
+                state = other
+                .Err(.TransportIo("device is not connected".clone()))
+            }
+        }
+    }
+    fn read_settings(mut state: DeviceState) -> Result<m725.protocol.SettingsBlock, m725.device.SessionError> {
+        match move state {
+            .HidLink(link) => {
+                let outcome = try link.read_settings()
+                state = .HidLink(link)
+                outcome
+            }
+            other => {
+                state = other
+                .Err(.TransportIo("device is not connected".clone()))
+            }
+        }
+    }
+
+    fn read_keymap(mut state: DeviceState) -> Result<m725.protocol.KeyMapBlock, m725.device.SessionError> {
+        match move state {
+            .HidLink(link) => {
+                let outcome = try link.read_keymap()
+                state = .HidLink(link)
+                outcome
+            }
+            other => {
+                state = other
+                .Err(.TransportIo("device is not connected".clone()))
+            }
+        }
+    }
+
+    fn read_battery(mut state: DeviceState) -> Result<m725.protocol.BatteryReading, m725.device.SessionError> {
+        match move state {
+            .HidLink(link) => {
+                let kind = link.kind()
+                let outcome = try link.read_battery_once(kind)
+                state = .HidLink(link)
+                outcome
+            }
+            other => {
+                state = other
+                .Err(.TransportIo("device is not connected".clone()))
+            }
+        }
+    }
+
+    fn close(mut state: DeviceState) -> () {
+        match move state {
+            .HidLink(link) => {
+                link.close()
+                state = .Hid
+            }
+            other => {
+                state = other
+            }
+        }
+    }
+}
+
+/// In-memory layer used by the developer demo and by worker tests.
+pub layer MemoryDeviceIo: DeviceIo {
+    fn connect(mut state: DeviceState) -> Result<(), str> {
+        match move state {
+            .Memory(m) => {
+                let outcome = m.connect()
+                state = .Memory(m)
+                outcome
+            }
+            other => {
+                state = other
+                .Err("in-memory device layer received a HID state".clone())
+            }
+        }
+    }
+
+    fn kind(state: DeviceState) -> m725.device.LinkKind {
+        match state {
+            .Memory(m) => m.kind(),
+            _ => .Wired
+        }
+    }
+
+    fn wake(mut state: DeviceState) -> Result<(), m725.device.SessionError> {
+        match move state {
+            .Memory(m) => {
+                let outcome = m.wake()
+                state = .Memory(m)
+                outcome
+            }
+            other => {
+                state = other
+                .Err(.TransportIo("in-memory device layer received a HID state".clone()))
+            }
+        }
+    }
+
+    fn read_all(mut state: DeviceState) -> Result<m725.device.Snapshot, m725.device.SessionError> {
+        match move state {
+            .Memory(m) => {
+                let outcome = m.read_all()
+                state = .Memory(m)
+                outcome
+            }
+            other => {
+                state = other
+                .Err(.TransportIo("in-memory device layer received a HID state".clone()))
+            }
+        }
+    }
+
+    fn write_settings(mut state: DeviceState, block: m725.protocol.SettingsBlock) -> Result<(), m725.device.SessionError> {
+        match move state {
+            .Memory(m) => {
+                let outcome = m.write_settings(block)
+                state = .Memory(m)
+                outcome
+            }
+            other => {
+                state = other
+                .Err(.TransportIo("in-memory device layer received a HID state".clone()))
+            }
+        }
+    }
+    fn write_keymap(mut state: DeviceState, block: m725.protocol.KeyMapBlock) -> Result<(), m725.device.SessionError> {
+        match move state {
+            .Memory(m) => {
+                let outcome = m.write_keymap(block)
+                state = .Memory(m)
+                outcome
+            }
+            other => {
+                state = other
+                .Err(.TransportIo("in-memory device layer received a HID state".clone()))
+            }
+        }
+    }
+
+    fn upload_macros(mut state: DeviceState, payload: [u8]) -> Result<(), m725.device.SessionError> {
+        match move state {
+            .Memory(m) => {
+                let outcome = m.upload_macros(payload)
+                state = .Memory(m)
+                outcome
+            }
+            other => {
+                state = other
+                .Err(.TransportIo("in-memory device layer received a HID state".clone()))
+            }
+        }
+    }
+
+    fn read_settings(mut state: DeviceState) -> Result<m725.protocol.SettingsBlock, m725.device.SessionError> {
+        match move state {
+            .Memory(m) => {
+                let outcome = m.read_settings()
+                state = .Memory(m)
+                outcome
+            }
+            other => {
+                state = other
+                .Err(.TransportIo("in-memory device layer received a HID state".clone()))
+            }
+        }
+    }
+
+    fn read_keymap(mut state: DeviceState) -> Result<m725.protocol.KeyMapBlock, m725.device.SessionError> {
+        match move state {
+            .Memory(m) => {
+                let outcome = m.read_keymap()
+                state = .Memory(m)
+                outcome
+            }
+            other => {
+                state = other
+                .Err(.TransportIo("in-memory device layer received a HID state".clone()))
+            }
+        }
+    }
+    fn read_battery(mut state: DeviceState) -> Result<m725.protocol.BatteryReading, m725.device.SessionError> {
+        match move state {
+            .Memory(m) => {
+                let outcome = m.read_battery()
+                state = .Memory(m)
+                outcome
+            }
+            other => {
+                state = other
+                .Err(.TransportIo("in-memory device layer received a HID state".clone()))
+            }
+        }
+    }
+
+    fn close(mut state: DeviceState) -> () {
+        match move state {
+            .Memory(m) => {
+                m.close()
+                state = .Memory(m)
+            }
+            other => {
+                state = other
+            }
+        }
+    }
+}
+
+priv fn worker_wake_busy_text(err: m725.device.SessionError) -> str {
+    "Waiting for the wireless mouse to wake (${err.message()}); retrying for up to ${m725.device.DEFAULT_WAKE_TIMEOUT_SECS}s..."
+}
+
+priv fn worker_sleep_wake_pause() needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(m725.device.WAKE_RETRY_PAUSE_MS.to_i64()))
+}
+
+priv fn worker_wait_wake(
+    mut state: DeviceState,
+    kind: m725.device.LinkKind,
+    emit: (move Event) -> (),
+) -> Result<(), str> needs { DeviceIo, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + m725.device.DEFAULT_WAKE_TIMEOUT_SECS * 1000000000u64
+    let retries: u32 = 0
+    loop {
+        match DeviceIo.wake(mut state) {
+            .Ok(_) => return .Ok(())
+            .Err(e) => {
+                if !m725.device.is_wake_retryable(kind, e) || std.sys.Clock.now() >= deadline {
+                    return .Err(e.message())
+                }
+                retries = retries + 1
+                if retries == 1 || retries % 10 == 0 {
+                    emit(.Busy(worker_wake_busy_text(e)))
+                }
+                worker_sleep_wake_pause()
+            }
+        }
+    }
+}
+
+priv fn worker_retry_read_all(
+    mut state: DeviceState,
+    kind: m725.device.LinkKind,
+    emit: (move Event) -> (),
+) -> Result<m725.device.Snapshot, str> needs { DeviceIo, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + m725.device.DEFAULT_WAKE_TIMEOUT_SECS * 1000000000u64
+    let retries: u32 = 0
+    loop {
+        match DeviceIo.read_all(mut state) {
+            .Ok(snapshot) => return .Ok(snapshot)
+            .Err(e) => {
+                if !m725.device.is_wake_retryable(kind, e) || std.sys.Clock.now() >= deadline {
+                    return .Err(e.message())
+                }
+                retries = retries + 1
+                if retries == 1 || retries % 10 == 0 {
+                    emit(.Busy(worker_wake_busy_text(e)))
+                }
+                worker_sleep_wake_pause()
+            }
+        }
+    }
+}
+
+priv fn worker_emit_battery(mut state: DeviceState, emit: (move Event) -> ()) needs { DeviceIo } {
+    match DeviceIo.read_battery(mut state) {
+        .Ok(reading) => emit(.Battery(.Ok(reading)))
+        .Err(e) => emit(.Battery(.Err(e.message())))
+    }
+}
+
+priv fn worker_refresh(mut state: DeviceState, emit: (move Event) -> ()) needs { DeviceIo, std.sys.Clock } {
+    emit(.Busy("Reading from mouse...".clone()))
+    match DeviceIo.connect(mut state) {
+        .Err(message) => emit(.Refreshed(.Err(message)))
+        .Ok(_) => {
+            let kind = DeviceIo.kind(state)
+            emit(.Link(kind))
+            match worker_retry_read_all(mut state, kind, emit) {
+                .Ok(snapshot) => {
+                    emit(.Refreshed(.Ok(snapshot)))
+                    worker_emit_battery(mut state, emit)
+                }
+                .Err(message) => emit(.Refreshed(.Err(message)))
+            }
+            DeviceIo.close(mut state)
+        }
+    }
+}
+
+priv fn worker_apply_inner(
+    mut state: DeviceState,
+    move request: ApplyRequest,
+    emit: (move Event) -> (),
+) -> Result<ApplyReport, str> needs { DeviceIo, std.sys.Clock } {
+    let target_settings = request.settings
+    let target_keymap = request.keymap
+    let previous_keymap = request.previous_keymap
+    if target_settings.is_none() && target_keymap.is_none() && request.macro_upload.is_none() {
+        return .Err("no changes to apply".clone())
+    }
+    match DeviceIo.connect(mut state) {
+        .Ok(_) => ()
+        .Err(message) => return .Err(message)
+    }
+    let kind = DeviceIo.kind(state)
+    emit(.Link(kind))
+    match worker_wait_wake(mut state, kind, emit) {
+        .Ok(_) => ()
+        .Err(message) => return .Err(message)
+    }
+
+    let macro_uploaded: Option<u64> = .None
+    let settings_applied = false
+    let keymap_applied = false
+    let settings_verdict: Option<m725.cli.ReadbackVerdict> = .None
+    let keymap_verdict: Option<m725.cli.KeymapReadbackVerdict> = .None
+    let warnings: Vec<str> = []
+
+    match request.macro_upload {
+        .Some(payload) => {
+            let payload_len = payload.len()
+            match DeviceIo.upload_macros(mut state, payload) {
+                .Err(e) => return .Err("Macro upload failed: ${e.message()}")
+                .Ok(_) => macro_uploaded = .Some(payload_len)
+            }
+        }
+        .None => ()
+    }
+
+    match target_settings {
+        .Some(target) => {
+            match DeviceIo.write_settings(mut state, target) {
+                .Err(e) => return .Err("Settings write failed: ${e.message()}")
+                .Ok(_) => settings_applied = true
+            }
+            let read_back = match DeviceIo.read_settings(mut state) {
+                .Ok(block) => block
+                .Err(e) => return .Err("The settings write was sent, but reading it back failed (${e.message()}). Read from mouse to check the device state.")
+            }
+            let sent = m725.protocol.SettingsBlock.write_bytes(target)
+            match m725.cli.verify_settings_readback(sent, read_back.bytes) {
+                .Exact => settings_verdict = .Some(.Exact)
+                .OnlyWriteTemplateDiffers(diffs) => {
+                    settings_verdict = .Some(.OnlyWriteTemplateDiffers(diffs))
+                    warnings.push("Settings read back as written. The four write-template bytes read back as 0x00, as expected.".clone())
+                }
+                .Mismatch(diffs) => {
+                    return .Err("Settings read-back verification failed: ${diffs.len()} byte(s) differ from what was written:\n${m725.cli.format_diff(sent, read_back.bytes)}")
+                }
+            }
+        }
+        .None => ()
+    }
+    match target_keymap {
+        .Some(target) => {
+            match DeviceIo.write_keymap(mut state, target) {
+                .Err(e) => return .Err("Button-map write failed: ${e.message()}")
+                .Ok(_) => keymap_applied = true
+            }
+            let read_back = match DeviceIo.read_keymap(mut state) {
+                .Ok(block) => block
+                .Err(e) => return .Err("The button-map write was sent, but reading it back failed (${e.message()}). Read from mouse to check the device state.")
+            }
+            match m725.cli.classify_keymap_readback(previous_keymap.bytes, target.bytes, read_back.bytes) {
+                .Exact => keymap_verdict = .Some(.Exact)
+                .StaleEqualsPrevious => {
+                    keymap_verdict = .Some(.StaleEqualsPrevious)
+                    warnings.push("Button map written and echoed by the mouse, but its read-back still shows the previous block (known firmware quirk). Read-back cannot confirm the new mapping - verify by pressing the button.".clone())
+                }
+                .Mismatch(diffs) => {
+                    return .Err("Button-map read-back verification failed: read-back is neither the written block nor the previous block; ${diffs.len()} byte(s) differ from what was written:\n${m725.cli.format_diff(target.bytes, read_back.bytes)}")
+                }
+            }
+        }
+        .None => ()
+    }
+
+    let refreshed: Option<m725.device.Snapshot> = .None
+    match DeviceIo.read_all(mut state) {
+        .Ok(snapshot) => {
+            let updated = snapshot
+            if keymap_applied {
+                match target_keymap {
+                    .Some(target) => updated.keymap = target
+                    .None => ()
+                }
+            }
+            refreshed = .Some(updated)
+        }
+        .Err(e) => {
+            warnings.push("Changes were written, but refreshing the device view failed (${e.message()}). Click Read from mouse to reload.".clone())
+        }
+    }
+
+    .Ok(ApplyReport {
+        macro_uploaded,
+        settings_applied,
+        keymap_applied,
+        settings_verdict,
+        keymap_verdict,
+        snapshot: refreshed,
+        warnings,
+    })
+}
+
+priv fn worker_apply(
+    mut state: DeviceState,
+    move request: ApplyRequest,
+    emit: (move Event) -> (),
+) -> () needs { DeviceIo, std.sys.Clock } {
+    match worker_apply_inner(mut state, move request, emit) {
+        .Ok(report) => {
+            emit(.Applied(.Ok(report)))
+            worker_emit_battery(mut state, emit)
+        }
+        .Err(message) => emit(.Applied(.Err(message)))
+    }
+    DeviceIo.close(mut state)
+}
+
+/// View to adopt after a successful apply: the refreshed snapshot when
+/// available, otherwise the previous snapshot with the acknowledged targets
+/// applied.
+pub fn snapshot_after_apply(
+    old: m725.device.Snapshot,
+    request: ApplyRequest,
+    report: ApplyReport,
+) -> m725.device.Snapshot {
+    match report.snapshot {
+        .Some(snapshot) => return snapshot
+        .None => ()
+    }
+    let out = old
+    if report.settings_applied {
+        match request.settings {
+            .Some(settings) => out.settings = settings
+            .None => ()
+        }
+    }
+    if report.keymap_applied {
+        match request.keymap {
+            .Some(keymap) => out.keymap = keymap
+            .None => ()
+        }
+    }
+    out
+}
+
+/// Run one command and stream every event to `emit` as it happens.
+pub fn run_command(
+    mut state: DeviceState,
+    move command: Command,
+    emit: (move Event) -> (),
+) -> () needs { DeviceIo, std.sys.Clock } {
+    match command {
+        .Refresh => worker_refresh(mut state, emit)
+        .Apply(request) => {
+            emit(.Busy("Applying changes...".clone()))
+            worker_apply(mut state, move request, emit)
+        }
+    }
+}
+
+/// Run one command synchronously and return the events it published.
+pub fn process_command(
+    mut state: DeviceState,
+    move command: Command,
+) -> Vec<Event> needs { DeviceIo, std.sys.Clock } {
+    let events: Vec<Event> = []
+    run_command(mut state, move command, { move event => events.push(event) })
+    events
+}
+

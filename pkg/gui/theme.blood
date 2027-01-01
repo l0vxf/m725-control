@@ -1,0 +1,479 @@
+namespace m725.gui
+
+// Visual tokens for the M725 Control UI: brushed silver on soft graphite.
+//
+// Two palettes share one token vocabulary:
+// - Dark (default): charcoal ground, graphite secondary surfaces, silver ink
+//   and a restrained brushed-silver accent.
+// - Light: cool porcelain ground, paper panels, graphite ink and the same
+//   brushed-silver action ramp.
+//
+// Colours are stored as packed 0xRRGGBB plus an alpha byte so the palette is
+// pure data that can be tested without a renderer; `Tone.color` converts to a
+// `ui.Color` when painting.
+
+/// Packed sRGB colour plus straight alpha (0-255).
+@derive(Eq, Copy)
+pub struct Tone {
+    pub rgb: u32
+    pub alpha: u8
+}
+
+/// Ambient shadow metadata (offset, blur, spread, alpha).
+@derive(Eq, Copy)
+pub struct ShadowMeta {
+    pub offset_y: i32
+    pub blur: u8
+    pub spread: u8
+    pub alpha: u8
+}
+
+/// Every theme-dependent colour and shadow token.
+@derive(Copy)
+pub struct Palette {
+    pub bg_top: Tone
+    pub bg_bottom: Tone
+    pub bg: Tone
+    pub panel: Tone
+    pub sidebar: Tone
+    pub card: Tone
+    pub surface: Tone
+    pub surface_hover: Tone
+    pub surface_active: Tone
+    pub surface_selected: Tone
+    pub code_bg: Tone
+    pub track_bg: Tone
+    pub border: Tone
+    pub border_strong: Tone
+    pub highlight: Tone
+    pub text: Tone
+    pub text_secondary: Tone
+    pub text_muted: Tone
+    pub text_disabled: Tone
+    pub accent: Tone
+    pub accent_hover: Tone
+    pub accent_ink: Tone
+    pub accent_fill: Tone
+    pub accent_fill_hover: Tone
+    pub accent_fill_active: Tone
+    pub on_accent: Tone
+    pub accent_soft: Tone
+    pub accent_border: Tone
+    pub metal_top: Tone
+    pub metal_bottom: Tone
+    pub metal_hover_top: Tone
+    pub metal_hover_bottom: Tone
+    pub metal_active_top: Tone
+    pub metal_active_bottom: Tone
+    pub metal_border: Tone
+    pub metal_hover_border: Tone
+    pub metal_active_border: Tone
+    pub metal_ink: Tone
+    pub success: Tone
+    pub success_soft: Tone
+    pub warning: Tone
+    pub warning_soft: Tone
+    pub error: Tone
+    pub error_soft: Tone
+    pub steel: Tone
+    pub steel_soft: Tone
+    pub grain_tint: Tone
+    pub shadow_card: ShadowMeta
+    pub shadow_raised: ShadowMeta
+    pub shadow_button: ShadowMeta
+    pub shadow_primary: ShadowMeta
+    pub shadow_mark: ShadowMeta
+    pub shadow_modal: ShadowMeta
+    pub shadow_overlay: ShadowMeta
+    pub backdrop_alpha: u8
+}
+
+pub fn tone_rgb(r: u8, g: u8, b: u8) -> Tone {
+    Tone { rgb: (r.to_u32() << 16u32) | (g.to_u32() << 8u32) | b.to_u32(), alpha: 255u8 }
+}
+
+pub fn tone_rgba(r: u8, g: u8, b: u8, a: u8) -> Tone {
+    let t = tone_rgb(r, g, b)
+    Tone { rgb: t.rgb, alpha: a }
+}
+
+pub fn tone_shadow(offset_y: i32, blur: u8, alpha: u8) -> ShadowMeta {
+    ShadowMeta { offset_y, blur, spread: 0u8, alpha }
+}
+
+/// Brushed-silver action ramp shared by both themes.
+pub fn metal_top_tone() -> Tone { tone_rgb(0xD4, 0xD8, 0xDE) }
+pub fn metal_bottom_tone() -> Tone { tone_rgb(0xBF, 0xC4, 0xCC) }
+pub fn metal_hover_top_tone() -> Tone { tone_rgb(0xDE, 0xE1, 0xE6) }
+pub fn metal_hover_bottom_tone() -> Tone { tone_rgb(0xCD, 0xD2, 0xD9) }
+pub fn metal_active_top_tone() -> Tone { tone_rgb(0xC6, 0xCB, 0xD2) }
+pub fn metal_active_bottom_tone() -> Tone { tone_rgb(0xA9, 0xAF, 0xB8) }
+pub fn metal_border_tone() -> Tone { tone_rgb(0x7A, 0x81, 0x8D) }
+pub fn metal_hover_border_tone() -> Tone { tone_rgb(0xB3, 0xB9, 0xC2) }
+pub fn metal_active_border_tone() -> Tone { tone_rgb(0x6B, 0x72, 0x7E) }
+pub fn metal_ink_tone() -> Tone { tone_rgb(0x14, 0x15, 0x18) }
+
+/// Cool satin light palette - porcelain ground, crisp paper panels.
+pub fn light_palette() -> Palette {
+    let mt = metal_top_tone()
+    let mb = metal_bottom_tone()
+    let mi = metal_ink_tone()
+    Palette {
+        bg_top: tone_rgb(0xF4, 0xF5, 0xF7),
+        bg_bottom: tone_rgb(0xE6, 0xE8, 0xEC),
+        bg: tone_rgb(0xED, 0xEF, 0xF2),
+        panel: tone_rgb(0xF2, 0xF3, 0xF6),
+        sidebar: tone_rgb(0xF2, 0xF3, 0xF6),
+        card: tone_rgb(0xFF, 0xFF, 0xFF),
+        surface: tone_rgb(0xEC, 0xEE, 0xF1),
+        surface_hover: tone_rgb(0xE3, 0xE6, 0xEA),
+        surface_active: tone_rgb(0xD8, 0xDC, 0xE2),
+        surface_selected: tone_rgb(0xDD, 0xE2, 0xE8),
+        code_bg: tone_rgb(0xE9, 0xEB, 0xEF),
+        track_bg: tone_rgb(0xD2, 0xD6, 0xDC),
+        border: tone_rgb(0xCD, 0xD1, 0xD8),
+        border_strong: tone_rgb(0x6B, 0x72, 0x7D),
+        highlight: tone_rgba(255, 255, 255, 235),
+        text: tone_rgb(0x18, 0x1A, 0x1D),
+        text_secondary: tone_rgb(0x4D, 0x53, 0x5C),
+        text_muted: tone_rgb(0x55, 0x5C, 0x66),
+        text_disabled: tone_rgb(0x73, 0x7A, 0x86),
+        accent: tone_rgb(0x5C, 0x64, 0x70),
+        accent_hover: tone_rgb(0x4A, 0x52, 0x5D),
+        accent_ink: tone_rgb(0x3F, 0x46, 0x50),
+        accent_fill: mb,
+        accent_fill_hover: metal_hover_bottom_tone(),
+        accent_fill_active: metal_active_bottom_tone(),
+        on_accent: mi,
+        accent_soft: tone_rgb(0xDD, 0xE2, 0xE8),
+        accent_border: tone_rgb(0x9A, 0xA1, 0xAC),
+        metal_top: mt,
+        metal_bottom: mb,
+        metal_hover_top: metal_hover_top_tone(),
+        metal_hover_bottom: metal_hover_bottom_tone(),
+        metal_active_top: metal_active_top_tone(),
+        metal_active_bottom: metal_active_bottom_tone(),
+        metal_border: metal_border_tone(),
+        metal_hover_border: metal_hover_border_tone(),
+        metal_active_border: metal_active_border_tone(),
+        metal_ink: mi,
+        success: tone_rgb(0x2C, 0x6B, 0x4A),
+        success_soft: tone_rgb(0xE0, 0xEF, 0xE6),
+        warning: tone_rgb(0x7B, 0x58, 0x17),
+        warning_soft: tone_rgb(0xF5, 0xEB, 0xD5),
+        error: tone_rgb(0xA2, 0x3E, 0x33),
+        error_soft: tone_rgb(0xF7, 0xE3, 0xE0),
+        steel: tone_rgb(0x2F, 0x61, 0x78),
+        steel_soft: tone_rgb(0xDF, 0xEA, 0xF0),
+        grain_tint: tone_rgba(0, 0, 0, 7),
+        shadow_card: tone_shadow(2, 8, 12),
+        shadow_raised: tone_shadow(6, 18, 18),
+        shadow_button: tone_shadow(1, 3, 10),
+        shadow_primary: tone_shadow(2, 6, 16),
+        shadow_mark: tone_shadow(2, 6, 16),
+        shadow_modal: tone_shadow(16, 40, 120),
+        shadow_overlay: tone_shadow(8, 18, 90),
+        backdrop_alpha: 125u8,
+    }
+}
+
+/// Brushed-graphite dark palette - the app's default appearance.
+pub fn dark_palette() -> Palette {
+    let mt = metal_top_tone()
+    let mb = metal_bottom_tone()
+    let mi = metal_ink_tone()
+    Palette {
+        bg_top: tone_rgb(0x13, 0x15, 0x18),
+        bg_bottom: tone_rgb(0x0D, 0x0E, 0x10),
+        bg: tone_rgb(0x10, 0x11, 0x13),
+        panel: tone_rgb(0x18, 0x1A, 0x1D),
+        sidebar: tone_rgb(0x18, 0x1A, 0x1D),
+        card: tone_rgb(0x20, 0x23, 0x27),
+        surface: tone_rgb(0x1B, 0x1D, 0x21),
+        surface_hover: tone_rgb(0x28, 0x2B, 0x30),
+        surface_active: tone_rgb(0x14, 0x16, 0x19),
+        surface_selected: tone_rgb(0x22, 0x27, 0x2D),
+        code_bg: tone_rgb(0x14, 0x16, 0x19),
+        track_bg: tone_rgb(0x14, 0x16, 0x19),
+        border: tone_rgb(0x34, 0x38, 0x3D),
+        border_strong: tone_rgb(0x7A, 0x81, 0x8C),
+        highlight: tone_rgba(255, 255, 255, 20),
+        text: tone_rgb(0xE5, 0xE7, 0xEB),
+        text_secondary: tone_rgb(0x92, 0x97, 0x9F),
+        text_muted: tone_rgb(0x8C, 0x92, 0x9B),
+        text_disabled: tone_rgb(0x6B, 0x72, 0x7C),
+        accent: tone_rgb(0xBF, 0xC4, 0xCC),
+        accent_hover: tone_rgb(0xD4, 0xD8, 0xDE),
+        accent_ink: tone_rgb(0xD4, 0xD8, 0xDE),
+        accent_fill: mb,
+        accent_fill_hover: metal_hover_bottom_tone(),
+        accent_fill_active: metal_active_bottom_tone(),
+        on_accent: mi,
+        accent_soft: tone_rgb(0x24, 0x29, 0x30),
+        accent_border: tone_rgb(0x7E, 0x85, 0x90),
+        metal_top: mt,
+        metal_bottom: mb,
+        metal_hover_top: metal_hover_top_tone(),
+        metal_hover_bottom: metal_hover_bottom_tone(),
+        metal_active_top: metal_active_top_tone(),
+        metal_active_bottom: metal_active_bottom_tone(),
+        metal_border: metal_border_tone(),
+        metal_hover_border: metal_hover_border_tone(),
+        metal_active_border: metal_active_border_tone(),
+        metal_ink: mi,
+        success: tone_rgb(0x8F, 0xD0, 0xAC),
+        success_soft: tone_rgb(0x1A, 0x2A, 0x22),
+        warning: tone_rgb(0xDC, 0xB3, 0x6C),
+        warning_soft: tone_rgb(0x2D, 0x26, 0x18),
+        error: tone_rgb(0xE7, 0x9A, 0x93),
+        error_soft: tone_rgb(0x33, 0x1E, 0x1E),
+        steel: tone_rgb(0x91, 0xBE, 0xD3),
+        steel_soft: tone_rgb(0x1A, 0x2A, 0x32),
+        grain_tint: tone_rgba(255, 255, 255, 8),
+        shadow_card: tone_shadow(4, 12, 58),
+        shadow_raised: tone_shadow(8, 24, 78),
+        shadow_button: tone_shadow(2, 4, 44),
+        shadow_primary: tone_shadow(2, 6, 54),
+        shadow_mark: tone_shadow(2, 6, 44),
+        shadow_modal: tone_shadow(20, 48, 180),
+        shadow_overlay: tone_shadow(8, 20, 140),
+        backdrop_alpha: 170u8,
+    }
+}
+
+/// User-facing appearance setting. Default is Dark.
+@derive(Copy, Eq)
+pub enum ThemeMode {
+    Light,
+    Dark,
+    System,
+}
+
+/// Segments shown in the appearance switch, left to right.
+pub fn theme_mode_all() -> [ThemeMode; 3] {
+    [.Light, .Dark, .System]
+}
+
+pub fn ThemeMode.label(m: ThemeMode) -> str {
+    match m {
+        .Light => "Light"
+        .Dark => "Dark"
+        .System => "System"
+    }
+}
+
+pub fn ThemeMode.as_str(m: ThemeMode) -> str {
+    match m {
+        .Light => "light"
+        .Dark => "dark"
+        .System => "system"
+    }
+}
+
+pub fn ThemeMode.parse(value: str) -> Option<ThemeMode> {
+    let v = std.text.lower(std.text.trim(value))
+    match v {
+        "light" => .Some(.Light)
+        "dark" => .Some(.Dark)
+        "system" => .Some(.System)
+        _ => .None
+    }
+}
+
+pub fn ThemeMode.index(m: ThemeMode) -> u64 {
+    match m {
+        .Light => 0u64
+        .Dark => 1u64
+        .System => 2u64
+    }
+}
+
+pub fn theme_mode_from_index(i: u64) -> ThemeMode {
+    match i {
+        0u64 => .Light
+        1u64 => .Dark
+        _ => .System
+    }
+}
+
+/// True when `mode` paints the dark palette. `System` follows `system_dark`.
+pub fn is_dark_for(mode: ThemeMode, system_dark: bool) -> bool {
+    match mode {
+        .Light => false
+        .Dark => true
+        .System => system_dark
+    }
+}
+
+pub fn palette_for(mode: ThemeMode, system_dark: bool) -> Palette {
+    if is_dark_for(mode, system_dark) { dark_palette() } else { light_palette() }
+}
+
+/// Convert a palette tone to a UI color.
+pub fn Tone.color(t: Tone) -> ui.Color {
+    let r = ((t.rgb >> 16u32) & 255u32).to_u8()
+    let g = ((t.rgb >> 8u32) & 255u32).to_u8()
+    let b = (t.rgb & 255u32).to_u8()
+    ui.Color.srgb(r, g, b, t.alpha.to_f32() / 255.0)
+}
+
+// Spacing, radii, type and motion (the only values the UI uses).
+pub const SPACE_1: f32 = 4.0
+pub const SPACE_2: f32 = 8.0
+pub const SPACE_3: f32 = 12.0
+pub const SPACE_4: f32 = 16.0
+pub const SPACE_6: f32 = 24.0
+pub const SPACE_8: f32 = 32.0
+pub const CONTROL_HEIGHT: f32 = 40.0
+pub const MENU_ROW_HEIGHT: f32 = 32.0
+pub const CARD_PADDING: i8 = 16
+pub const TYPE_TITLE: f32 = 24.0
+pub const TYPE_BODY: f32 = 14.0
+pub const TYPE_CAPTION: f32 = 12.0
+pub const RADIUS_SM: u8 = 8
+pub const RADIUS_MD: u8 = 10
+pub const RADIUS_LG: u8 = 16
+pub const RADIUS_CARD: u8 = 12
+pub const RADIUS_BUTTON: u8 = 10
+pub const RADIUS_CHIP: u8 = 8
+pub const SIDEBAR_WIDTH: f32 = 256.0
+pub const MOTION_FAST: f32 = 0.15
+pub const MOTION_BASE: f32 = 0.18
+pub const MOTION_SLOW: f32 = 0.20
+pub const WHITE_TONE: Tone = Tone { rgb: 0xFFFFFF, alpha: 255u8 }
+pub const BLACK_TONE: Tone = Tone { rgb: 0x000000, alpha: 255u8 }
+
+fn tone_channel(t: Tone, shift: u32) -> u8 {
+    ((t.rgb >> shift) & 255u32).to_u8()
+}
+
+fn lerp_channel(a: u8, b: u8, t: f32) -> u8 {
+    let af = a.to_f32()
+    let bf = b.to_f32()
+    let out = af + (bf - af) * t
+    std.f32.round(std.f32.clamp(out, 0.0, 255.0)).to_u8()
+}
+
+/// Linear blend between two opaque tones, clamped to 0.0..=1.0.
+pub fn mix_tone(a: Tone, b: Tone, t: f32) -> Tone {
+    let u = std.f32.clamp(t, 0.0, 1.0)
+    if u <= 0.0 { return a }
+    if u >= 1.0 { return b }
+    tone_rgb(
+        lerp_channel(tone_channel(a, 16u32), tone_channel(b, 16u32), u),
+        lerp_channel(tone_channel(a, 8u32), tone_channel(b, 8u32), u),
+        lerp_channel(tone_channel(a, 0u32), tone_channel(b, 0u32), u),
+    )
+}
+
+fn channel_linear(byte: u8) -> f32 {
+    let c = byte.to_f32() / 255.0
+    if c <= 0.04045 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) }
+}
+
+fn relative_luminance(t: Tone) -> f32 {
+    0.2126 * channel_linear(tone_channel(t, 16u32))
+        + 0.7152 * channel_linear(tone_channel(t, 8u32))
+        + 0.0722 * channel_linear(tone_channel(t, 0u32))
+}
+
+/// WCAG 2.x contrast ratio between two opaque tones, from 1.0 to 21.0.
+pub fn contrast_ratio(a: Tone, b: Tone) -> f32 {
+    let la = relative_luminance(a)
+    let lb = relative_luminance(b)
+    let lighter = if la >= lb { la } else { lb }
+    let darker = if la >= lb { lb } else { la }
+    (lighter + 0.05) / (darker + 0.05)
+}
+
+// Theme preference persistence.
+
+pub const SETTINGS_FILE: str = "ui-settings.txt"
+
+pub fn settings_path() -> str needs { std.sys.Env } {
+    let dir = match std.sys.Env.var_non_empty("M725_GUI_DATA_DIR") {
+        .Some(d) => d
+        .None => data_dir()
+    }
+    std.path.join(dir, SETTINGS_FILE)
+}
+
+/// Parse the settings file text. Missing, empty or unknown values mean Dark.
+pub fn parse_settings(text: str) -> ThemeMode {
+    let mode = ThemeMode.Dark
+    let lines = std.text.lines(text)
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = std.text.trim(lines[i])
+        let pair = std.text.split_once(line, "=") catch { _ => std.text.Pair { before: "", after: "" } }
+        if pair.before == "theme=" || pair.before == "theme" {
+            match ThemeMode.parse(pair.after) {
+                .Some(parsed) => mode = parsed
+                .None => ()
+            }
+        }
+        i = i + 1u64
+    }
+    mode
+}
+
+pub fn encode_settings(mode: ThemeMode) -> str {
+    "theme=${mode.as_str()}\n"
+}
+
+/// Read the remembered theme from `path`; errors mean Dark.
+pub fn load_mode_from(path: str) -> ThemeMode needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { _ => return ThemeMode.Dark }
+    parse_settings(text)
+}
+
+/// Remember `mode` at `path`.
+pub fn save_mode_to(path: str, mode: ThemeMode) -> Result<(), str> needs { std.sys.Fs } {
+    let parent = std.path.parent(path) catch { _ => "" }
+    if parent.len() > 0u64 {
+        std.sys.Fs.make_dir_all(parent) catch { e => return .Err("${e}") }
+    }
+    let bytes = std.bytes.Bytes.into_vec(std.text.into_bytes(encode_settings(mode)))
+    std.sys.Fs.write(path, bytes) catch {
+        e => return .Err("${e}")
+    }
+    .Ok(())
+}
+
+pub fn load_mode() -> ThemeMode needs { std.sys.Env, std.sys.Fs } {
+    load_mode_from(settings_path())
+}
+
+pub fn save_mode(mode: ThemeMode) -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
+    save_mode_to(settings_path(), mode)
+}
+
+// Static grain.
+
+pub const GRAIN_TILE: u64 = 128u64
+
+fn grain_hash(x: u32, y: u32) -> u32 {
+    let h = std.u32.wrapping_mul(x, 0x9E3779B1u32) ^ std.u32.wrapping_mul(y, 0x85EBCA6Bu32) ^ 0xA5A55A5Au32
+    h = h ^ (h >> 15u32)
+    h = std.u32.wrapping_mul(h, 0x2C1B3C6Du32)
+    h = h ^ (h >> 12u32)
+    h = std.u32.wrapping_mul(h, 0x297A2D39u32)
+    h ^ (h >> 15u32)
+}
+
+/// Deterministic monochrome noise tile (128x128 grayscale bytes).
+pub fn grain_pixels() -> Vec<u8> {
+    let pixels: Vec<u8> = []
+    let y: u32 = 0u32
+    while y < 128u32 {
+        let x: u32 = 0u32
+        while x < 128u32 {
+            let h = grain_hash(x, y)
+            let v = 48u32 + (((h >> 8u32) & 255u32) * 176u32) / 255u32
+            pixels.push(v.to_u8())
+            x = x + 1u32
+        }
+        y = y + 1u32
+    }
+    pixels
+}

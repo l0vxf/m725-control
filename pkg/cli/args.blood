@@ -1,0 +1,329 @@
+namespace m725.cli
+
+// Command-line model for m725-cli (mirrors the clap definitions of the Rust
+// implementation; parsing semantics are checked in args_tests.blood).
+
+@derive(cli.Value, Copy, Eq, Show)
+pub enum BatteryLink {
+    /// Wired when its config collection is present, otherwise the 2.4 GHz receiver
+    Auto
+    /// Wired PID 0x226E only
+    Wired
+    /// 2.4 GHz receiver PID 0x226F only
+    Receiver
+}
+
+pub fn BatteryLink.to_preference(v: BatteryLink) -> m725.device.LinkPreference {
+    match v {
+        .Auto => .Auto
+        .Wired => .Wired
+        .Receiver => .Receiver
+    }
+}
+
+priv fn validate_preset(preset: u8) -> () fails { CliError } {
+    if preset < 1 || preset > 5 {
+        fail err("invalid value for --preset: ${preset} is not in 1..=5")
+    }
+}
+
+priv fn validate_keymap_record(record: u8) -> () fails { CliError } {
+    if record > 41 {
+        fail err("invalid value for --record: ${record} is not in 0..=41")
+    }
+}
+
+priv fn validate_command(command: Command) -> () fails { CliError } {
+    match command {
+        .List => {}
+        .Read { link } => { let _ = link }
+        .Backup { out, link } => { let _ = out; let _ = link }
+        .Restore { input, apply, link } => { let _ = input; let _ = apply; let _ = link }
+        .Dpi { cmd, link } => {
+            let _ = link
+            match cmd {
+                .Set { preset, dpi, experimental, apply } => {
+                    let _ = dpi; let _ = experimental; let _ = apply
+                    validate_preset(preset)?
+                }
+                .Enable { preset, apply } => { let _ = apply; validate_preset(preset)? }
+                .Disable { preset, apply } => { let _ = apply; validate_preset(preset)? }
+                .Active { preset, apply } => { let _ = apply; validate_preset(preset)? }
+            }
+        }
+        .Polling { cmd, link } => { let _ = cmd; let _ = link }
+        .Debounce { cmd, link } => { let _ = cmd; let _ = link }
+        .Sleep { cmd, link } => { let _ = cmd; let _ = link }
+        .Rgb { cmd, link } => {
+            let _ = link
+            match cmd {
+                .Set { preset, color, experimental, apply } => {
+                    let _ = color; let _ = experimental; let _ = apply
+                    validate_preset(preset)?
+                }
+            }
+        }
+        .Keymap { cmd, link } => {
+            let _ = link
+            match cmd {
+                .Set { record, code, macros, experimental, apply } => {
+                    let _ = code; let _ = macros; let _ = experimental; let _ = apply
+                    validate_keymap_record(record)?
+                }
+            }
+        }
+        .Macro { cmd, link } => { let _ = cmd; let _ = link }
+        .Battery { link, wake_timeout } => { let _ = link; let _ = wake_timeout }
+    }
+}
+
+/// Parse arguments (without the program name) and apply clap-equivalent range
+/// checks that `std.cli` does not express.
+pub fn Cli.parse_validated(args: Vec<str>) -> Result<Cli, CliError> {
+    let parsed = cli.parse<Cli>(args) catch {
+        usage => return .Err(err(usage.message.clone()))
+    }
+    validate_command(parsed.command.clone()) catch {
+        e => return .Err(e)
+    }
+    .Ok(parsed)
+}
+
+@derive(cli.Command, Eq, Show)
+@cli.Command(name: "m725-cli", about: "Redragon M725-LIT (wired or 2.4 GHz receiver) configuration tool")
+pub struct Cli {
+    pub command: Command
+}
+
+@derive(cli.Command, Eq, Show)
+pub enum Command {
+    /// Enumerate Redragon HID devices (read-only; opens nothing)
+    List
+    /// Read and show the current settings, key map and descriptor (read-only)
+    Read {
+        /// Link to use: auto (wired when present, else 2.4 GHz receiver), wired, or receiver
+        @cli.Command(long: "link", default: "auto")
+        link: BatteryLink,
+    }
+    /// Read the device and save all blocks to a backup file
+    Backup {
+        /// File to write the backup to (refuses to overwrite an existing file)
+        @cli.Command(long: "out", value_name: "FILE")
+        out: str,
+        /// Link to use: auto (wired when present, else 2.4 GHz receiver), wired, or receiver
+        @cli.Command(long: "link", default: "auto")
+        link: BatteryLink,
+    }
+    /// Diff the device against a backup and (with --apply) write it back
+    Restore {
+        /// Backup file created by `backup`
+        @cli.Command(long: "input", value_name: "FILE")
+        input: str,
+        /// Actually write the differing blocks and verify by reading back
+        @cli.Command(long: "apply")
+        apply: bool,
+        /// Link to use: auto (wired when present, else 2.4 GHz receiver), wired, or receiver
+        @cli.Command(long: "link", default: "auto")
+        link: BatteryLink,
+    }
+    /// DPI preset commands
+    Dpi {
+        cmd: DpiCmd,
+        /// Link to use: auto (wired when present, else 2.4 GHz receiver), wired, or receiver
+        @cli.Command(long: "link", default: "auto")
+        link: BatteryLink,
+    }
+    /// Polling-rate commands (confirmed: 125, 250, 500 or 1000 Hz)
+    Polling {
+        cmd: PollingCmd,
+        @cli.Command(long: "link", default: "auto")
+        link: BatteryLink,
+    }
+    /// Debounce commands (confirmed: 6, 8 or 12 ms)
+    Debounce {
+        cmd: DebounceCmd,
+        @cli.Command(long: "link", default: "auto")
+        link: BatteryLink,
+    }
+    /// Sleep timer commands (Bluetooth Level 1/2 and 2.4G Level 1/2)
+    Sleep {
+        cmd: SleepCmd,
+        @cli.Command(long: "link", default: "auto")
+        link: BatteryLink,
+    }
+    /// Per-preset LED colour commands (experimental)
+    Rgb {
+        cmd: RgbCmd,
+        @cli.Command(long: "link", default: "auto")
+        link: BatteryLink,
+    }
+    /// Key-map record commands (fixed names, fire:..., key:..., macro:... and hex codes)
+    Keymap {
+        cmd: KeymapCmd,
+        @cli.Command(long: "link", default: "auto")
+        link: BatteryLink,
+    }
+    /// Macro list upload commands (whole-list op15; no read-back exists)
+    Macro {
+        cmd: MacroCmd,
+        @cli.Command(long: "link", default: "auto")
+        link: BatteryLink,
+    }
+    /// Read battery percentage and charging status (one captured op1A poll; read-only)
+    Battery {
+        /// Link to query: auto (wired when present, else 2.4 GHz receiver), wired, or receiver
+        @cli.Command(long: "link", default: "auto")
+        link: BatteryLink,
+        /// Seconds to keep retrying while a sleeping wireless mouse wakes (receiver only)
+        @cli.Command(long: "wake-timeout", value_name: "SECONDS", default: "30")
+        wake_timeout: u64,
+    }
+}
+
+@derive(cli.Command, Eq, Show)
+pub enum DpiCmd {
+    /// Set a preset's DPI (confirmed multiples of 50 in 400..=4050)
+    Set {
+        /// Preset number: 1 = Dpi1 .. 5 = Dpi5
+        @cli.Command(long: "preset")
+        preset: u8,
+        /// DPI value (multiple of 50)
+        @cli.Command(long: "dpi")
+        dpi: u32,
+        /// Allow formula values outside the confirmed 400..=4050 range
+        @cli.Command(long: "experimental")
+        experimental: bool,
+        /// Write the change (otherwise dry run)
+        @cli.Command(long: "apply")
+        apply: bool,
+    }
+    /// Enable a preset (sets its enable byte to 0x01)
+    Enable {
+        /// Preset number: 1 = Dpi1 .. 5 = Dpi5
+        @cli.Command(long: "preset")
+        preset: u8,
+        /// Write the change (otherwise dry run)
+        @cli.Command(long: "apply")
+        apply: bool,
+    }
+    /// Disable a preset (sets its enable byte to 0x00)
+    Disable {
+        /// Preset number: 1 = Dpi1 .. 5 = Dpi5
+        @cli.Command(long: "preset")
+        preset: u8,
+        /// Write the change (otherwise dry run)
+        @cli.Command(long: "apply")
+        apply: bool,
+    }
+    /// Make a preset the active one (byte 12, 0-based index)
+    Active {
+        /// Preset number: 1 = Dpi1 .. 5 = Dpi5
+        @cli.Command(long: "preset")
+        preset: u8,
+        /// Write the change (otherwise dry run)
+        @cli.Command(long: "apply")
+        apply: bool,
+    }
+}
+
+@derive(cli.Command, Eq, Show)
+pub enum PollingCmd {
+    /// Set the polling rate (125, 250, 500 or 1000 Hz)
+    Set {
+        /// Polling rate in Hz (125, 250, 500 or 1000)
+        @cli.Command(long: "rate")
+        rate: u32,
+        /// Write the change (otherwise dry run)
+        @cli.Command(long: "apply")
+        apply: bool,
+    }
+}
+
+@derive(cli.Command, Eq, Show)
+pub enum DebounceCmd {
+    /// Set the debounce time (6, 8 or 12 ms)
+    Set {
+        /// Debounce time in ms (6, 8 or 12)
+        @cli.Command(long: "ms")
+        ms: u32,
+        /// Write the change (otherwise dry run)
+        @cli.Command(long: "apply")
+        apply: bool,
+    }
+}
+
+@derive(cli.Command, Eq, Show)
+pub enum SleepCmd {
+    /// Set a sleep timer (uncaptured original options need --experimental)
+    Set {
+        /// Sleep field: bt-l1, bt-l2, 2g4-l1 or 2g4-l2
+        @cli.Command(long: "field")
+        field: str,
+        /// Sleep timeout in minutes (must be an option for the field)
+        @cli.Command(long: "minutes")
+        minutes: u32,
+        /// Allow a listed sleep option that was not captured on the wire
+        @cli.Command(long: "experimental")
+        experimental: bool,
+        /// Write the change (otherwise dry run)
+        @cli.Command(long: "apply")
+        apply: bool,
+    }
+}
+
+@derive(cli.Command, Eq, Show)
+pub enum RgbCmd {
+    /// Set a preset's LED colour (experimental; only fixed colours were seen)
+    Set {
+        /// Preset number: 1 = Dpi1 .. 5 = Dpi5
+        @cli.Command(long: "preset")
+        preset: u8,
+        /// Colour as RRGGBB hex, e.g. FF8000 or #00ff7f
+        @cli.Command(long: "color", value_name: "RRGGBB")
+        color: str,
+        /// Required acknowledgement that RGB writes are experimental
+        @cli.Command(long: "experimental")
+        experimental: bool,
+        /// Write the change (otherwise dry run)
+        @cli.Command(long: "apply")
+        apply: bool,
+    }
+}
+
+@derive(cli.Command, Eq, Show)
+pub enum KeymapCmd {
+    /// Reassign one key-map record to a fixed action, Fire sequence, keyboard key or known hex code
+    Set {
+        /// Record index 0..=41
+        @cli.Command(long: "record")
+        record: u8,
+        /// Fixed name (e.g. left-click, back, play-pause, copy), fire:INTERVAL:COUNT (e.g. fire:50:2), key:<name> or <mods>+key:<name> (e.g. ctrl+shift+key:z), macro:<index>:<mode>[:<rate>] (e.g. macro:0:stop, macro:1:times:3; needs --macros), or a supported 24-bit hex code (e.g. 0x130300)
+        @cli.Command(long: "code")
+        code: str,
+        /// Macro library file (same format as `macro upload`) providing the macro list for a macro:<index>:... code; the list is uploaded before the key map is written
+        @cli.Command(long: "macros", value_name: "FILE")
+        macros: Option<str>,
+        /// Allow live-tested or experimental actions (anything not confirmed)
+        @cli.Command(long: "experimental")
+        experimental: bool,
+        /// Write the change (otherwise dry run)
+        @cli.Command(long: "apply")
+        apply: bool,
+    }
+}
+
+@derive(cli.Command, Eq, Show)
+pub enum MacroCmd {
+    /// Upload a whole macro list file to the mouse (dry run by default)
+    Upload {
+        /// Macro library JSON (`m725-control-macros` v1) or one single-macro `.mac` file (treated as a one-macro list)
+        @cli.Command(long: "file", value_name: "FILE")
+        file: str,
+        /// Allow events outside the wire-captured set (only keyboard a/b/c and mouse left/right are confirmed)
+        @cli.Command(long: "experimental")
+        experimental: bool,
+        /// Write the change (otherwise dry run)
+        @cli.Command(long: "apply")
+        apply: bool,
+    }
+}

@@ -1,0 +1,853 @@
+namespace m725.gui
+
+// Tests for pure GUI display/decision helpers, mirrored from app.rs and
+// main.rs tests.
+
+priv fn app_test_macro(name: str, events: Vec<m725.protocol.MacroEvent>) -> m725.protocol.Macro {
+    m725.protocol.Macro {
+        guid: "test-guid-${name}"
+        name: name.clone()
+        events: events.clone()
+    }
+}
+
+priv fn app_test_key_event(delay_ms: u16, usage: u8, down: bool) -> m725.protocol.MacroEvent {
+    m725.protocol.MacroEvent.key(delay_ms, usage, down)
+}
+
+priv fn app_test_mouse_event(delay_ms: u16, button: u8, down: bool) -> m725.protocol.MacroEvent {
+    m725.protocol.MacroEvent.mouse(delay_ms, button, down)
+}
+
+priv fn app_test_opt_str(o: Option<str>, expected: str) -> bool {
+    match o {
+        .Some(s) => s == expected
+        .None => false
+    }
+}
+
+priv fn app_test_ok(r: Result<(), str>) {
+    match r {
+        .Ok(_) => {}
+        .Err(e) => { assert false; let _ = e }
+    }
+}
+
+priv fn app_test_opt_u8(o: Option<u8>, expected: u8) -> bool {
+    match o {
+        .Some(v) => v == expected
+        .None => false
+    }
+}
+
+priv fn app_test_link_opt(o: Option<m725.device.LinkKind>, expected: m725.device.LinkKind) -> bool {
+    match o {
+        .Some(v) => v == expected
+        .None => false
+    }
+}
+
+priv fn app_test_opt_f32(o: Option<f32>, expected: f32) -> bool {
+    match o {
+        .Some(v) => v == expected
+        .None => false
+    }
+}
+
+priv fn app_test_empty_bytes() -> Vec<u8> { [] }
+
+test "app_logic_connection_and_battery_labels_cover_all_states" {
+    assert link_label(.Wired) == "USB cable"
+    assert link_label(.Receiver) == "2.4 GHz receiver"
+    assert connected_pill_text(.Some(.Wired)) == "Connected \u{00B7} USB cable"
+    assert connected_pill_text(.Some(.Receiver)) == "Connected \u{00B7} 2.4 GHz receiver"
+    assert connected_pill_text(.None) == "Mouse connected"
+
+    let idle = battery_reading_ui(98u8, .NotCharging)
+    assert battery_chip_text(idle) == "98%"
+    assert battery_tooltip(idle) == "Battery 98%, not charging"
+    assert app_test_opt_u8(battery_fill_percent(idle), 98u8)
+
+    let charging = battery_reading_ui(98u8, .Charging)
+    assert battery_chip_text(charging) == "98% \u{00B7} charging"
+    assert battery_tooltip(charging) == "Battery 98%, charging"
+
+    let full = battery_reading_ui(100u8, .FullyCharged)
+    assert battery_chip_text(full) == "100% \u{00B7} fully charged"
+    assert battery_tooltip(full) == "Battery 100%, fully charged"
+    assert app_test_opt_u8(battery_fill_percent(full), 100u8)
+
+    let unavailable = battery_unavailable_ui("timed out waiting for a matching device reply")
+    assert battery_chip_text(unavailable) == "-"
+    assert battery_tooltip(unavailable) == "Battery level unavailable: timed out waiting for a matching device reply"
+    assert battery_fill_percent(unavailable) is .None
+}
+
+test "app_logic_battery_chip_width_fallback_bolt_and_charge_tone" {
+    let charging = battery_reading_ui(98u8, .Charging)
+    assert app_test_opt_str(battery_chip_label_px(charging, 200.0, 8.0), "98% \u{00B7} charging")
+    assert app_test_opt_str(battery_chip_label_px(charging, 166.0, 8.0), "98% \u{00B7} charging")
+    assert app_test_opt_str(battery_chip_label_px(charging, 165.0, 8.0), "98%")
+    assert app_test_opt_str(battery_chip_label_px(charging, 78.0, 8.0), "98%")
+    assert battery_chip_label_px(charging, 77.0, 8.0) is .None
+
+    let unavailable = battery_unavailable_ui("timed out")
+    assert app_test_opt_str(battery_chip_label_px(unavailable, 62.0, 8.0), "-")
+    assert battery_chip_label_px(unavailable, 61.0, 8.0) is .None
+
+    assert !battery_chip_uses_bolt(charging, "98% \u{00B7} charging")
+    assert battery_chip_uses_bolt(charging, "98%")
+    let full = battery_reading_ui(100u8, .FullyCharged)
+    assert !battery_chip_uses_bolt(full, "100%")
+    let idle = battery_reading_ui(98u8, .NotCharging)
+    assert !battery_chip_uses_bolt(idle, "98%")
+    assert !battery_chip_uses_bolt(unavailable, "-")
+
+    let dark = dark_palette()
+    assert battery_charge_severity(battery_reading_ui(100u8, .NotCharging)) == 2u8
+    assert battery_charge_severity(battery_reading_ui(30u8, .NotCharging)) == 1u8
+    assert battery_charge_severity(battery_reading_ui(15u8, .NotCharging)) == 0u8
+    assert battery_charge_severity(unavailable) == 3u8
+    assert battery_charge_tone(dark, battery_reading_ui(100u8, .NotCharging)) == dark.success
+    assert battery_charge_tone(dark, battery_reading_ui(30u8, .NotCharging)) == dark.warning
+    assert battery_charge_tone(dark, battery_reading_ui(15u8, .NotCharging)) == dark.error
+    assert battery_charge_tone(dark, unavailable) == dark.text_muted
+}
+
+test "app_logic_link_change_drops_previous_battery_until_new_reading_arrives" {
+    let reading = battery_reading_ui(95u8, .NotCharging)
+    let (link1, battery1) = adopt_link(.Some(.Receiver), .Some(reading), .Receiver)
+    assert app_test_link_opt(link1, .Receiver)
+    assert battery1 is .Some(_)
+    let (link2, battery2) = adopt_link(link1, battery1, .Wired)
+    assert app_test_link_opt(link2, .Wired)
+    assert battery2 is .None
+}
+
+priv fn app_test_edited_draft() -> Draft {
+    let draft = Draft.new(demo_baseline_snapshot())
+    app_test_ok(draft.set_preset_dpi(0u64, 450u32))
+    draft.set_polling(.Hz1000)
+    app_test_ok(draft.set_key(3u64, 0x130300u32))
+    draft
+}
+
+test "app_logic_restore_page_defaults_scopes_pages_and_backups_reset_whole_mouse" {
+    let presets = app_test_edited_draft()
+    app_test_ok(restore_page_defaults(mut presets, .Presets))
+    assert presets.preset(0u64) is .Ok(p) && p.dpi is .Some(400u32)
+    assert presets.polling() is .Some(.Hz1000)
+    assert (presets.keymap().code(3u64) catch { _ => 0u32 }) == 0x130300u32
+
+    let performance = app_test_edited_draft()
+    app_test_ok(restore_page_defaults(mut performance, .Performance))
+    assert performance.polling() is .Some(.Hz500)
+    assert performance.preset(0u64) is .Ok(p) && p.dpi is .Some(450u32)
+    assert (performance.keymap().code(3u64) catch { _ => 0u32 }) == 0x130300u32
+
+    let buttons = app_test_edited_draft()
+    app_test_ok(restore_page_defaults(mut buttons, .Buttons))
+    assert (buttons.keymap().code(3u64) catch { _ => 0u32 }) == 0x101000u32
+    assert buttons.preset(0u64) is .Ok(p) && p.dpi is .Some(450u32)
+    assert buttons.polling() is .Some(.Hz1000)
+
+    let backups = app_test_edited_draft()
+    app_test_ok(restore_page_defaults(mut backups, .Backups))
+    assert backups.preset(0u64) is .Ok(p) && p.dpi is .Some(400u32)
+    assert backups.preset(1u64) is .Ok(p) && p.dpi is .Some(800u32)
+    assert backups.preset(4u64) is .Ok(p) && p.dpi is .Some(4000u32)
+    assert backups.polling() is .Some(.Hz500)
+    assert (backups.keymap().code(3u64) catch { _ => 0u32 }) == 0x101000u32
+    backups.discard()
+    assert !backups.has_pending()
+
+    let overview = Draft.new(demo_baseline_snapshot())
+    app_test_ok(overview.set_preset_dpi(0u64, 450u32))
+    app_test_ok(restore_page_defaults(mut overview, .Overview))
+    assert overview.preset(0u64) is .Ok(p) && p.dpi is .Some(450u32)
+    assert overview.review().changes.len() == 1u64
+    let about = Draft.new(demo_baseline_snapshot())
+    app_test_ok(about.set_preset_dpi(0u64, 450u32))
+    app_test_ok(restore_page_defaults(mut about, .About))
+    assert about.preset(0u64) is .Ok(p) && p.dpi is .Some(450u32)
+    assert about.review().changes.len() == 1u64
+}
+
+test "app_logic_about_page_static_destination_and_helpers" {
+    assert PAGE_ALL.len() == 7u64
+    assert Page.index(.Overview) == 0u64
+    assert page_from_index(6u64) == .About
+    assert Page.Macros.nav_label() == "Macros"
+    assert Page.Macros.title() == "Macros"
+    assert Page.Macros.subtitle() == "Record, edit and assign mouse macros."
+    assert Page.About.nav_label() == "About"
+    assert Page.About.subtitle() == "Version and credits."
+    assert APP_VERSION == "v0.1.0"
+    assert ABOUT_DEVELOPER == "mayzen"
+    assert !ABOUT_DEVELOPER.contains("maagli")
+    assert ABOUT_DESCRIPTION.contains("USB cable")
+    assert ABOUT_DESCRIPTION.contains("2.4 GHz receiver")
+    assert ABOUT_DESCRIPTION.contains("Apply")
+    assert ABOUT_INDEPENDENCE.contains("Independent")
+    assert ABOUT_INDEPENDENCE.contains("unofficial")
+    assert ABOUT_INDEPENDENCE.contains("Redragon")
+    for page in PAGE_ALL {
+        assert is_static_page(page) == (page == .About)
+    }
+    assert ABOUT_DEVELOPER_ROLE == "Developer of M725 Control"
+    assert developer_monogram(ABOUT_DEVELOPER) == "M"
+    assert developer_monogram("  mayzen") == "M"
+    assert developer_monogram("123") == "1"
+    assert developer_monogram("") == "?"
+    assert about_layout(656.0) == (408.0, 232.0)
+    let (app_w, dev_w) = about_layout(820.0)
+    let diff = dev_w - 278.8
+    let abs_diff = if diff < 0.0 { -diff } else { diff }
+    assert abs_diff < 0.01
+    let sum_diff = app_w + dev_w + SPACE_4 - 820.0
+    let abs_sum = if sum_diff < 0.0 { -sum_diff } else { sum_diff }
+    assert abs_sum < 0.01
+    assert about_layout(1200.0) == (884.0, 300.0)
+}
+
+test "app_logic_page_defaults_flags_and_hover_copy" {
+    assert !has_page_defaults(.Overview)
+    assert has_page_defaults(.Presets)
+    assert has_page_defaults(.Performance)
+    assert has_page_defaults(.Buttons)
+    assert !has_page_defaults(.Macros)
+    assert has_page_defaults(.Backups)
+    assert !has_page_defaults(.About)
+    for page in PAGE_ALL {
+        if has_page_defaults(page) {
+            let text = page.defaults_hover()
+            assert text.contains("pending changes")
+            assert text.contains("Nothing is written until Apply")
+        }
+    }
+    assert Page.Macros.defaults_hover().contains("stored locally")
+    assert !Page.Macros.defaults_hover().contains("pending changes")
+    assert Page.About.defaults_hover().contains("About")
+}
+
+test "app_logic_window_size_and_scale_override_parsing" {
+    let size1 = parse_size("960x640")
+    assert size1 is .Some((w, h)) && w == 960.0 && h == 640.0
+    let size2 = parse_size("1280X900")
+    assert size2 is .Some((w, h)) && w == 1280.0 && h == 900.0
+    assert parse_size("100x100") is .None
+    assert parse_size("nope") is .None
+    assert app_test_opt_f32(parse_scale("1.0"), 1.0)
+    assert app_test_opt_f32(parse_scale("1.5"), 1.5)
+    assert parse_scale("0.25") is .None
+    assert parse_scale("4") is .None
+    assert parse_scale("nope") is .None
+}
+
+test "app_logic_pending_counts_split_presets_performance_buttons_macros" {
+    let draft = Draft.new(demo_baseline_snapshot())
+    assert pending_counts(draft) == [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+
+    let presets = Draft.new(demo_baseline_snapshot())
+    app_test_ok(presets.set_preset_dpi(0u64, 450u32))
+    app_test_ok(presets.set_active_preset(3u64))
+    app_test_ok(presets.set_preset_enabled(3u64, false))
+    assert pending_counts(presets) == [0u64, 3u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+
+    let polling = Draft.new(demo_baseline_snapshot())
+    polling.set_polling(.Hz1000)
+    assert pending_counts(polling) == [0u64, 0u64, 1u64, 0u64, 0u64, 0u64, 0u64]
+
+    let split = Draft.new(demo_baseline_snapshot())
+    split.set_polling(.Hz1000)
+    app_test_ok(split.set_preset_dpi(0u64, 450u32))
+    app_test_ok(split.set_preset_rgb(2u64, [255u8, 60u8, 0u8]))
+    app_test_ok(split.set_key(3u64, 0x130300u32))
+    app_test_ok(split.set_key(5u64, 0x100200u32))
+    assert pending_counts(split) == [0u64, 2u64, 1u64, 2u64, 0u64, 0u64, 0u64]
+
+    let performance = Draft.new(demo_baseline_snapshot())
+    performance.set_debounce(.Ms12)
+    app_test_ok(performance.set_sleep_minutes(.BtLevel1, 5u8))
+    app_test_ok(performance.set_sleep_minutes(.G24Level1, 15u8))
+    app_test_ok(performance.set_sleep_minutes(.G24Level2, 30u8))
+    assert pending_counts(performance) == [0u64, 0u64, 4u64, 0u64, 0u64, 0u64, 0u64]
+}
+
+test "app_logic_pending_counts_with_library_marks_macro_upload_only_with_refs" {
+    let events1: Vec<m725.protocol.MacroEvent> = [
+        app_test_key_event(10u16, 0x04u8, true),
+        app_test_key_event(0u16, 0x04u8, false),
+    ]
+    let events2: Vec<m725.protocol.MacroEvent> = [app_test_key_event(5u16, 0x05u8, true)]
+    let m1 = app_test_macro("macro_1", events1)
+    let m2 = app_test_macro("macro_2", events2)
+    let applied: Vec<m725.protocol.Macro> = [m1.clone()]
+    let library: Vec<m725.protocol.Macro> = [m1, m2]
+    let draft = Draft.new(demo_baseline_snapshot())
+
+    assert pending_counts_with_library(draft, library, applied) == [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    app_test_ok(draft.set_macro_assignment(3u64, 0u8, .Regular))
+    assert pending_counts_with_library(draft, library, applied) == [0u64, 0u64, 0u64, 1u64, 1u64, 0u64, 0u64]
+    assert pending_counts_with_library(draft, applied, applied) == [0u64, 0u64, 0u64, 1u64, 0u64, 0u64, 0u64]
+
+    let renamed: Vec<m725.protocol.Macro> = []
+    let first = applied[0].clone()
+    renamed.push(m725.protocol.Macro { guid: first.guid.clone(), name: "renamed".clone(), events: first.events.clone() })
+    assert pending_counts_with_library(draft, renamed, applied) == [0u64, 0u64, 0u64, 1u64, 0u64, 0u64, 0u64]
+}
+
+test "app_logic_compact_apply_feedback_and_benign_write_template" {
+    let base = ApplyReport {
+        settings_applied: true
+        keymap_applied: true
+        settings_verdict: .None
+        keymap_verdict: .Some(.Exact)
+        snapshot: .None
+        warnings: []
+        macro_uploaded: .None
+    }
+    let (kind, detail) = compact_apply_feedback(base)
+    assert kind == .Success
+    assert detail.len() == 2u64
+
+    let stale_warnings: Vec<str> = [
+        "Button map written and echoed by the mouse, but its read-back still shows the previous block (known firmware quirk). Read-back cannot confirm the new mapping - verify by pressing the button.".clone(),
+    ]
+    let stale = ApplyReport {
+        settings_applied: true
+        keymap_applied: true
+        settings_verdict: .None
+        keymap_verdict: .Some(.StaleEqualsPrevious)
+        snapshot: .None
+        warnings: stale_warnings
+        macro_uploaded: .None
+    }
+    let (kind2, detail2) = compact_apply_feedback(stale)
+    assert kind2 == .Warning
+    let has_prev = false
+    for note in detail2 {
+        if note.contains("previous block") { has_prev = true }
+    }
+    assert has_prev
+
+    let template_warnings: Vec<str> = [
+        "Settings read back as written. The four write-template bytes read back as 0x00, as expected.".clone(),
+    ]
+    let template_only = ApplyReport {
+        settings_applied: true
+        keymap_applied: false
+        settings_verdict: .Some(.Exact)
+        keymap_verdict: .None
+        snapshot: .None
+        warnings: template_warnings
+        macro_uploaded: .None
+    }
+    let (kind3, detail3) = compact_apply_feedback(template_only)
+    assert kind3 == .Success
+    let has_template = false
+    for note in detail3 {
+        if note.contains("write-template") { has_template = true }
+    }
+    assert has_template
+
+    let macro_upload = ApplyReport {
+        settings_applied: true
+        keymap_applied: true
+        settings_verdict: .None
+        keymap_verdict: .Some(.Exact)
+        snapshot: .None
+        warnings: []
+        macro_uploaded: .Some(145u64)
+    }
+    let (kind4, detail4) = compact_apply_feedback(macro_upload)
+    assert kind4 == .Success
+    let has_upload = false
+    for note in detail4 {
+        if note == "Macro list uploaded (145 bytes)." { has_upload = true }
+    }
+    assert has_upload
+
+    assert apply_warning_is_benign("Settings read back as written. The four write-template bytes read back as 0x00, as expected.")
+    assert !apply_warning_is_benign("Button map written and echoed by the mouse, but its read-back still shows the previous block.")
+    assert !apply_warning_is_benign("Changes were written, but refreshing the device view failed (timeout). Click Read from mouse to reload.")
+}
+
+priv fn app_test_backup_entry(readable: bool) -> BackupEntry {
+    BackupEntry {
+        path: "unused".clone()
+        file_name: "unused.txt".clone()
+        stamp_key: .None
+        size_bytes: 0u64
+        readable: readable
+        summary: "".clone()
+    }
+}
+
+priv fn app_test_profile_entry(readable: bool) -> ProfileEntry {
+    ProfileEntry {
+        path: "unused".clone()
+        name: "Unused".clone()
+        stamp_key: .None
+        size_bytes: 0u64
+        readable: readable
+        summary: "".clone()
+    }
+}
+
+test "app_logic_overview_data_reads_baseline_and_tracks_edits" {
+    let draft = Draft.new(demo_baseline_snapshot())
+    let no_macros: Vec<m725.protocol.Macro> = []
+    let no_backups: Vec<BackupEntry> = []
+    let no_profiles: Vec<ProfileEntry> = []
+    let data = overview_data(draft, no_macros, no_backups, no_profiles)
+    assert data.active_stage == 2u64
+    assert data.active_dpi is .Some(1600u32)
+    assert data.active_rgb is .Some(rgb) && rgb == [0u8, 255u8, 0u8]
+    assert overview_active_value(data) == "1,600 DPI"
+    assert overview_active_caption(data) == "Dpi3 \u{00B7} #00FF00"
+    assert overview_polling_value(data) == "500 Hz"
+    assert overview_polling_caption(data) == "8 ms debounce"
+    assert data.callouts.len() == 6u64
+    let names = ["Left", "Middle", "Right", "Forward", "Back", "DPI"]
+    for i in 0..6u64 {
+        assert data.callouts[i].name == names[i]
+    }
+    let code0 = draft.keymap().code(0u64) catch { _ => 0u32 }
+    let code5 = draft.keymap().code(5u64) catch { _ => 0u32 }
+    assert data.callouts[0].action == code_display_or_unknown(code0)
+    assert data.callouts[5].action == code_display_or_unknown(code5)
+    assert data.assigned_primary == 6u64
+    assert data.backup_count == 0u64
+    assert data.profile_count == 0u64
+
+    let edited = Draft.new(demo_baseline_snapshot())
+    app_test_ok(edited.set_preset_dpi(0u64, 450u32))
+    app_test_ok(edited.set_active_preset(0u64))
+    app_test_ok(edited.set_preset_rgb(0u64, [255u8, 60u8, 0u8]))
+    edited.set_polling(.Hz1000)
+    edited.set_debounce(.Ms12)
+    app_test_ok(edited.set_action(0u64, m725.protocol.KeyAction.Fixed(.RightClick)))
+    app_test_ok(edited.set_action(1u64, m725.protocol.KeyAction.Fixed(.LeftClick)))
+    let backups: Vec<BackupEntry> = [app_test_backup_entry(true), app_test_backup_entry(true), app_test_backup_entry(false)]
+    let profiles: Vec<ProfileEntry> = [app_test_profile_entry(true), app_test_profile_entry(false)]
+    let data2 = overview_data(edited, no_macros, backups, profiles)
+    assert data2.active_stage == 0u64
+    assert data2.active_dpi is .Some(450u32)
+    assert data2.active_rgb is .Some(rgb) && rgb == [255u8, 60u8, 0u8]
+    assert overview_active_value(data2) == "450 DPI"
+    assert overview_active_caption(data2) == "Dpi1 \u{00B7} #FF3C00"
+    assert overview_polling_value(data2) == "1,000 Hz"
+    assert overview_polling_caption(data2) == "12 ms debounce"
+    assert data2.assigned_primary == 6u64
+    assert data2.backup_count == 2u64
+    assert data2.profile_count == 1u64
+}
+
+test "app_logic_overview_data_resolves_macro_names_and_missing_entries" {
+    let draft = Draft.new(demo_baseline_snapshot())
+    app_test_ok(draft.set_macro_assignment(3u64, 0u8, .ReleaseStop))
+    app_test_ok(draft.set_macro_assignment(4u64, 1u8, .Repeat(3u8)))
+    let events: Vec<m725.protocol.MacroEvent> = [app_test_key_event(10u16, 0x04u8, true)]
+    let library: Vec<m725.protocol.Macro> = [app_test_macro("macro_1", events)]
+    let no_backups: Vec<BackupEntry> = []
+    let no_profiles: Vec<ProfileEntry> = []
+    let data = overview_data(draft, library, no_backups, no_profiles)
+    assert data.callouts[3].name == "Forward"
+    assert data.callouts[3].action == "Macro macro_1 \u{00B7} Release Stop"
+    assert data.callouts[4].name == "Back"
+    assert data.callouts[4].action == "Macro #1 3 times (not in library)"
+
+    let empty: Vec<m725.protocol.Macro> = []
+    let unresolved = overview_data(draft, empty, no_backups, no_profiles)
+    assert unresolved.callouts[3].action == "Macro #0 Release Stop (not in library)"
+    let code0 = draft.keymap().code(0u64) catch { _ => 0u32 }
+    assert unresolved.callouts[0].action == code_display_or_unknown(code0)
+}
+
+priv fn app_test_fixed_choice(a: m725.protocol.FixedAction) -> ActionChoice {
+    ActionChoice.Action(m725.protocol.KeyAction.Fixed(a))
+}
+
+priv fn app_test_key_named(name: str) -> m725.protocol.KeyboardKey {
+    match m725.protocol.keyboard_key_by_name(name) {
+        .Some(k) => k.clone()
+        .None => { assert false; m725.protocol.KeyboardKey { usage: 0u8, name: "".clone(), label: "".clone() } }
+    }
+}
+
+priv fn app_test_mods(bits: u8) -> m725.protocol.KeyboardModifiers {
+    m725.protocol.KeyboardModifiers.from_bits(bits) ?? m725.protocol.MOD_CTRL
+}
+
+test "app_logic_button_action_menu_groups_and_resolution_cover_categories" {
+    let empty: Vec<m725.protocol.Macro> = []
+    let groups = action_groups_with_library(empty)
+    assert groups.len() == 7u64
+    let titles = ["Mouse & DPI", "Fire keys", "Keyboard", "Multimedia", "System Function", "Office Key", "Macro"]
+    let sizes = [8u64, 1u64, 1u64, 18u64, 3u64, 11u64, 0u64]
+    for i in 0..7u64 {
+        assert groups[i].0 == titles[i]
+        assert groups[i].1.len() == sizes[i]
+    }
+    assert groups[0].1[0] == app_test_fixed_choice(.LeftClick)
+    assert groups[0].1[7] == app_test_fixed_choice(.DpiCycle)
+    assert groups[1].1[0] == ActionChoice.Fire
+    assert groups[2].1[0] == ActionChoice.Keyboard
+    assert groups[3].1[0] == app_test_fixed_choice(.OpenPlayer)
+    assert groups[3].1[17] == app_test_fixed_choice(.Email)
+    assert groups[4].1[0] == app_test_fixed_choice(.Sleep)
+    assert groups[4].1[2] == app_test_fixed_choice(.Power)
+    assert groups[5].1[0] == app_test_fixed_choice(.Open)
+    assert groups[5].1[10] == app_test_fixed_choice(.ZoomIn)
+    let total = 0u64
+    for i in 0..groups.len() {
+        total += groups[i].1.len()
+    }
+    assert total == 42u64
+
+    let none = app_test_mods(0u8)
+    let fire_action = m725.protocol.KeyAction.Fire { interval_ms: 25u8, count: 4u8 }
+    let keyboard_action = m725.protocol.KeyAction.Keyboard {
+        modifiers: m725.protocol.MOD_CTRL.union(m725.protocol.MOD_SHIFT)
+        key: app_test_key_named("z")
+    }
+    assert action_choice_is_selected(ActionChoice.Fire, .Some(fire_action.clone()))
+    assert !action_choice_is_selected(ActionChoice.Fire, .Some(keyboard_action.clone()))
+    assert action_choice_is_selected(ActionChoice.Keyboard, .Some(keyboard_action.clone()))
+    assert !action_choice_is_selected(ActionChoice.Keyboard, .Some(fire_action.clone()))
+    let resolved_fire = resolve_choice(ActionChoice.Fire, .Some(fire_action.clone()))
+    assert resolved_fire == m725.protocol.KeyAction.Fire { interval_ms: 25u8, count: 4u8 }
+    let resolved_kb = resolve_choice(ActionChoice.Keyboard, .Some(keyboard_action.clone()))
+    assert resolved_kb == m725.protocol.KeyAction.Keyboard {
+        modifiers: m725.protocol.MOD_CTRL.union(m725.protocol.MOD_SHIFT)
+        key: app_test_key_named("z")
+    }
+    let default_fire = resolve_choice(ActionChoice.Fire, .None)
+    assert default_fire == m725.protocol.KeyAction.Fire { interval_ms: 50u8, count: 2u8 }
+    let default_kb = resolve_choice(ActionChoice.Keyboard, .None)
+    assert default_kb == m725.protocol.KeyAction.Keyboard { modifiers: none, key: app_test_key_named("a") }
+    assert action_choice_label(ActionChoice.Fire, empty) == "Fire"
+    assert action_choice_label(ActionChoice.Keyboard, empty) == "Keyboard"
+    assert action_choice_label(app_test_fixed_choice(.ZoomIn), empty) == "Zoom In"
+}
+
+test "app_logic_buttons_page_lists_six_skips_6_and_7_keeps_preserved_codes" {
+    let draft = Draft.new(demo_baseline_snapshot())
+    let baseline = button_records(draft.keymap(), draft.previous_keymap())
+    assert baseline == [0u64, 1u64, 2u64, 3u64, 4u64, 5u64]
+    app_test_ok(draft.set_action(9u64, m725.protocol.KeyAction.Fixed(.Copy)))
+    app_test_ok(draft.set_action(12u64, m725.protocol.KeyAction.Fixed(.Paste)))
+    app_test_ok(draft.set_action(3u64, m725.protocol.KeyAction.Fixed(.DpiCycle)))
+    let listed = button_records(draft.keymap(), draft.previous_keymap())
+    assert listed == [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 9u64, 12u64]
+    assert (draft.keymap().code(6u64) catch { _ => 0u32 }) == 0xA03000u32
+    assert (draft.keymap().code(7u64) catch { _ => 0u32 }) == 0xA03100u32
+    app_test_ok(draft.restore_button_defaults())
+    assert (draft.keymap().code(6u64) catch { _ => 0u32 }) == 0xA03000u32
+    assert (draft.keymap().code(7u64) catch { _ => 0u32 }) == 0xA03100u32
+}
+
+test "app_logic_keyboard_key_groups_partition_curated_table" {
+    let groups = keyboard_key_groups()
+    let titles = ["Letters A-Z", "Digits 0-9", "Editing & symbols", "Function & navigation", "Number pad", "International & extra"]
+    let counts = [26u64, 10u64, 18u64, 26u64, 16u64, 10u64]
+    assert groups.len() == 6u64
+    for i in 0..6u64 {
+        assert groups[i].0 == titles[i]
+        assert groups[i].1.len() == counts[i]
+    }
+    assert groups[0].1[0].label == "A"
+    assert groups[0].1[25].label == "Z"
+    assert groups[1].1[0].label == "0"
+    assert groups[1].1[9].label == "9"
+    assert groups[4].1[0].label == "Num /"
+    assert groups[4].1[15].label == "Decimal"
+    assert groups[5].1[0].label == "Non-US Backslash"
+    assert groups[5].1[9].label == "LANG 2"
+    assert keyboard_key_group_index(0x04u8) == 0u64
+    assert keyboard_key_group_index(0x1Eu8) == 1u64
+    assert keyboard_key_group_index(0x28u8) == 2u64
+    assert keyboard_key_group_index(0x3Au8) == 3u64
+    assert keyboard_key_group_index(0x54u8) == 4u64
+    assert keyboard_key_group_index(0x64u8) == 5u64
+
+    let listed = 0u64
+    for i in 0..6u64 {
+        for j in 0..groups[i].1.len() {
+            let key = groups[i].1[j]
+            let source = m725.protocol.KEYBOARD_KEYS[listed]
+            assert key.usage == source.usage
+            assert key.name == source.name
+            assert key.label == source.label
+            listed += 1u64
+        }
+    }
+    assert listed == m725.protocol.KEYBOARD_KEYS.len()
+}
+
+test "app_logic_macro_labels_resolve_names_release_modes_and_missing_entries" {
+    let events1: Vec<m725.protocol.MacroEvent> = [app_test_key_event(0u16, 0x04u8, true)]
+    let events2: Vec<m725.protocol.MacroEvent> = [app_test_key_event(0u16, 0x05u8, true)]
+    let library: Vec<m725.protocol.Macro> = [app_test_macro("macro_1", events1), app_test_macro("macro_2", events2)]
+    let code0_regular = m725.protocol.encode_macro_ref(m725.protocol.MacroRef { index: 0u8, release: .Regular }) catch { _ => 0u32 }
+    let code1_release = m725.protocol.encode_macro_ref(m725.protocol.MacroRef { index: 1u8, release: .ReleaseStop }) catch { _ => 0u32 }
+    let code1_down = m725.protocol.encode_macro_ref(m725.protocol.MacroRef { index: 1u8, release: .PressDown }) catch { _ => 0u32 }
+    let code1_immediate = m725.protocol.encode_macro_ref(m725.protocol.MacroRef { index: 1u8, release: .ReleaseImmediately }) catch { _ => 0u32 }
+    let code1_repeat = m725.protocol.encode_macro_ref(m725.protocol.MacroRef { index: 1u8, release: .Repeat(3u8) }) catch { _ => 0u32 }
+    let code2_regular = m725.protocol.encode_macro_ref(m725.protocol.MacroRef { index: 2u8, release: .Regular }) catch { _ => 0u32 }
+
+    assert action_selected_label_with_library(0u32, library) == "Unassigned"
+    assert action_selected_label_with_library(0x00A030u32, library) == "Unknown"
+    assert action_selected_label_with_library(code0_regular, library) == "Macro macro_1 \u{00B7} Regular"
+    assert action_selected_label_with_library(code1_release, library) == "Macro macro_2 \u{00B7} Release Stop"
+    assert action_selected_label_with_library(code1_down, library) == "Macro macro_2 \u{00B7} Press Down"
+    assert action_selected_label_with_library(code1_immediate, library) == "Macro macro_2 \u{00B7} Release Immediately"
+    assert action_selected_label_with_library(code1_repeat, library) == "Macro macro_2 \u{00B7} 3 times"
+    assert action_selected_label_with_library(code2_regular, library) == "Macro #2 Regular (not in library)"
+
+    assert code_display_with_library(code0_regular, library) == "Macro macro_1 \u{00B7} Regular"
+    assert code_display_with_library(0x123456u32, library) == "0x123456 (unknown)"
+    assert code_display_with_library(0x70FF04u32, library) == "0x70FF04 (unknown)"
+    assert code_display_with_library(0x710000u32, library) == "0x710000 (unknown)"
+    assert m725.protocol.macro_ref_display(0x70FF04u32, library) is .None
+    assert key_action_change_label_with_library(code1_release, library) == "Macro macro_2 \u{00B7} Release Stop"
+    let empty: Vec<m725.protocol.Macro> = []
+    assert key_action_change_label_with_library(code0_regular, empty) == "Macro #0 Regular (not in library)"
+    assert key_action_change_label_with_library(0x70FF04u32, library) == "0x70FF04 (unknown)"
+
+    assert action_choice_label(ActionChoice.Macro(0u64), library) == "macro_1"
+    assert action_choice_label(ActionChoice.Macro(1u64), library) == "macro_2"
+    assert action_choice_label(ActionChoice.Macro(2u64), library) == "Macro #3"
+    assert action_choice_is_selected_for_code(ActionChoice.Macro(1u64), code1_release, library)
+    assert !action_choice_is_selected_for_code(ActionChoice.Macro(0u64), code1_release, library)
+    assert !action_choice_is_selected_for_code(ActionChoice.Fire, code1_release, library)
+    assert action_choice_is_selected_for_code(ActionChoice.Macro(1u64), code1_release, empty)
+    let plain = m725.protocol.encode_key_action(m725.protocol.KeyAction.Fixed(.Forward)) catch { _ => 0u32 }
+    assert action_choice_is_selected_for_code(app_test_fixed_choice(.Forward), plain, library)
+    assert !action_choice_is_selected_for_code(ActionChoice.Macro(0u64), plain, library)
+
+    let groups = action_groups_with_library(library)
+    assert groups[6].1.len() == 2u64
+    assert groups[6].1[0] == ActionChoice.Macro(0u64)
+    assert groups[6].1[1] == ActionChoice.Macro(1u64)
+}
+
+test "app_logic_macro_release_labels_and_key_choice_groups" {
+    assert macro_release_combo_label(.Regular) == "Regular"
+    assert macro_release_combo_label(.ReleaseStop) == "Release Stop"
+    assert macro_release_combo_label(.PressDown) == "Press Down"
+    assert macro_release_combo_label(.ReleaseImmediately) == "Release Immediately"
+    assert macro_release_combo_label(.Repeat(1u8)) == "Stop after the specified number of times"
+    assert macro_release_combo_label(.Repeat(9u8)) == "Stop after the specified number of times"
+    assert macro_release_same_variant(.Repeat(1u8), .Repeat(9u8))
+    assert !macro_release_same_variant(.Regular, .Repeat(1u8))
+    assert macro_release_same_variant(.ReleaseStop, .ReleaseStop)
+
+    let groups = macro_key_choice_groups()
+    assert groups.len() == 8u64
+    assert groups[0].0 == "Mouse buttons"
+    assert groups[1].0 == "Modifiers"
+    assert groups[2].0 == "Letters A-Z"
+    assert groups[0].1.len() == 3u64
+    assert groups[0].1[0] == (m725.protocol.MACRO_EVENT_MOUSE, 1u8, "Mouse Left")
+    assert groups[0].1[1] == (m725.protocol.MACRO_EVENT_MOUSE, 2u8, "Mouse Right")
+    assert groups[0].1[2] == (m725.protocol.MACRO_EVENT_MOUSE, 3u8, "Mouse Middle")
+    assert groups[1].1.len() == 4u64
+    assert groups[1].1[0] == (m725.protocol.MACRO_EVENT_KEYBOARD, 0xE0u8, "Ctrl")
+    assert groups[1].1[3] == (m725.protocol.MACRO_EVENT_KEYBOARD, 0xE3u8, "Win")
+    assert groups[7].1.len() == 10u64
+    assert groups[7].1[0] == (m725.protocol.MACRO_EVENT_KEYBOARD, 0x64u8, "Non-US Backslash")
+    let total = 0u64
+    for i in 0..groups.len() {
+        total += groups[i].1.len()
+        for j in 0..groups[i].1.len() {
+            let entry = groups[i].1[j]
+            let event = m725.protocol.MacroEvent { delay_ms: 0u16, code: entry.0, button: entry.1, down: true }
+            m725.protocol.validate_macro_event(event) catch { _ => assert false }
+        }
+    }
+    assert total == 113u64
+    assert macro_editor_event_label(app_test_key_event(0u16, 0xE0u8, true)) == "Ctrl"
+    assert macro_editor_event_label(app_test_mouse_event(0u16, 1u8, true)) == "Mouse Left"
+    assert macro_editor_event_label(app_test_key_event(0u16, 0x04u8, true)) == "A"
+}
+
+test "app_logic_recorder_push_event_measures_delay_clamps_and_stops_at_cap" {
+    let empty: Vec<m725.protocol.Macro> = []
+    let rec = recorder_state_new()
+    let no_events: Vec<m725.protocol.MacroEvent> = []
+    assert recorder_push_event(mut rec, empty, true, .None, no_events, m725.protocol.MACRO_EVENT_KEYBOARD, 0x04u8, true, 120.4)
+    assert rec.events.len() == 1u64
+    assert rec.events[0] == app_test_key_event(120u16, 0x04u8, true)
+    let no_events2: Vec<m725.protocol.MacroEvent> = []
+    assert recorder_push_event(mut rec, empty, true, .None, no_events2, m725.protocol.MACRO_EVENT_KEYBOARD, 0x04u8, false, 245.6)
+    assert rec.events[1] == app_test_key_event(125u16, 0x04u8, false)
+    let no_events3: Vec<m725.protocol.MacroEvent> = []
+    assert recorder_push_event(mut rec, empty, true, .None, no_events3, m725.protocol.MACRO_EVENT_MOUSE, 1u8, true, 1000000.0)
+    assert rec.events[2] == app_test_mouse_event(65535u16, 1u8, true)
+    let no_events4: Vec<m725.protocol.MacroEvent> = []
+    assert recorder_push_event(mut rec, empty, true, .None, no_events4, m725.protocol.MACRO_EVENT_MOUSE, 1u8, false, 999999.0)
+    assert rec.events[3] == app_test_mouse_event(0u16, 1u8, false)
+
+    let capped = recorder_state_new()
+    let pushed = 0u64
+    for index in 0..400u32 {
+        let elapsed = index.to_f64() * 10.0 + 10.0
+        let no_events5: Vec<m725.protocol.MacroEvent> = []
+        if recorder_push_event(mut capped, empty, true, .None, no_events5, m725.protocol.MACRO_EVENT_KEYBOARD, 0x04u8, true, elapsed) {
+            pushed += 1u64
+        } else {
+            break
+        }
+    }
+    assert capped.cap_reached
+    assert pushed > 0u64
+    let events = capped.events.clone()
+    let candidate_macro = app_test_macro("", events)
+    let lib: Vec<m725.protocol.Macro> = [candidate_macro]
+    let payload = match (try m725.protocol.build_macro_payload(lib)) {
+        .Ok(p) => p
+        .Err(_) => { assert false; app_test_empty_bytes() }
+    }
+    assert payload.len() <= m725.protocol.MACRO_PAYLOAD_MAX
+    let over = capped.events.clone()
+    over.push(app_test_key_event(10u16, 0x04u8, true))
+    let over_macro = app_test_macro("", over)
+    let over_lib: Vec<m725.protocol.Macro> = [over_macro]
+    match (try m725.protocol.build_macro_payload(over_lib)) {
+        .Ok(_) => assert false
+        .Err(_) => {}
+    }
+    let count = capped.events.len()
+    let no_events6: Vec<m725.protocol.MacroEvent> = []
+    assert !recorder_push_event(mut capped, empty, true, .None, no_events6, m725.protocol.MACRO_EVENT_KEYBOARD, 0x04u8, true, 99999.0)
+    assert capped.events.len() == count
+}
+
+test "app_logic_recorder_fit_and_payload_errors" {
+    let existing_events: Vec<m725.protocol.MacroEvent> = [
+        app_test_key_event(10u16, 0x04u8, true),
+        app_test_key_event(0u16, 0x04u8, false),
+    ]
+    let library: Vec<m725.protocol.Macro> = [app_test_macro("macro_1", existing_events)]
+    let one: Vec<m725.protocol.MacroEvent> = [app_test_key_event(5u16, 0x05u8, true)]
+    assert recorder_events_fit(library, false, .Some(0u64), one)
+    let one2: Vec<m725.protocol.MacroEvent> = [app_test_key_event(5u16, 0x05u8, true)]
+    assert recorder_events_fit(library, true, .None, one2)
+    let one3: Vec<m725.protocol.MacroEvent> = [app_test_key_event(5u16, 0x05u8, true)]
+    assert !recorder_events_fit(library, false, .Some(5u64), one3)
+    let empty_events: Vec<m725.protocol.MacroEvent> = []
+    assert !recorder_events_fit(library, false, .Some(0u64), empty_events)
+
+    let too_many: Vec<m725.protocol.MacroEvent> = []
+    for index in 0..200u32 {
+        too_many.push(app_test_key_event(10u16, 0x04u8, index % 2u32 == 0u32))
+    }
+    assert macro_editor_payload_error(library, false, .Some(0u64), too_many) is .Some(_)
+    let one4: Vec<m725.protocol.MacroEvent> = [app_test_key_event(0u16, 0x04u8, true)]
+    assert macro_editor_payload_error(library, false, .Some(0u64), one4) is .None
+
+    let events: Vec<m725.protocol.MacroEvent> = [app_test_key_event(0u16, 0x04u8, true)]
+    let empty_lib: Vec<m725.protocol.Macro> = []
+    assert macro_editor_payload_error(empty_lib, true, .None, events) is .None
+    let bad: Vec<m725.protocol.MacroEvent> = [app_test_key_event(0u16, 0x03u8, true)]
+    assert macro_editor_payload_error(empty_lib, true, .None, bad) is .Some(_)
+    let full: Vec<m725.protocol.Macro> = []
+    for index in 0..MACRO_MAX_COUNT {
+        let ev: Vec<m725.protocol.MacroEvent> = [app_test_key_event(0u16, 0x04u8, true)]
+        full.push(app_test_macro("m${index}", ev))
+    }
+    let full_payload = (try m725.protocol.build_macro_payload(full))
+    match full_payload {
+        .Ok(_) => assert false
+        .Err(_) => {}
+    }
+    let events2: Vec<m725.protocol.MacroEvent> = [app_test_key_event(0u16, 0x04u8, true)]
+    let err_full = macro_editor_payload_error(full, true, .None, events2)
+    match err_full {
+        .Some(message) => assert message.contains("delete one before adding another")
+        .None => assert false
+    }
+    let events3: Vec<m725.protocol.MacroEvent> = [app_test_key_event(0u16, 0x04u8, true)]
+    let err_replace = macro_editor_payload_error(full, false, .Some(0u64), events3)
+    match err_replace {
+        .Some(message) => assert !message.contains("delete one before adding another")
+        .None => assert false
+    }
+}
+
+test "app_logic_profile_sleep_polling_and_selection_labels" {
+    assert can_save_profile(true, false, false)
+    assert !can_save_profile(false, false, false)
+    assert !can_save_profile(true, true, false)
+    assert !can_save_profile(true, false, true)
+    assert profile_restore_label("Gaming") == "Profile \"Gaming\""
+    assert copy_name_suggestion("Gaming") == "Gaming copy"
+    assert copy_name_suggestion("  Work  ") == "Work copy"
+    let long = ""
+    for _i in 0..40u64 { long.push("x") }
+    let suggested = copy_name_suggestion(long)
+    assert suggested.ends_with(" copy")
+    assert suggested.char_count() == PROFILE_MAX_NAME_CHARS
+    let base35 = ""
+    for _i in 0..35u64 { base35.push("y") }
+    let full = "${base35} copy"
+    assert copy_name_suggestion(full) == full
+    match (try validate_profile_name(suggested)) {
+        .Ok(name) => assert name == suggested
+        .Err(_) => assert false
+    }
+    assert copy_name_suggestion("   ") == "Profile copy"
+
+    assert sleep_selected_text(.BtLevel1, 1u8) == "1 min"
+    assert sleep_selected_text(.BtLevel1, 15u8) == "15 min"
+    assert sleep_selected_text(.BtLevel2, 3u8) == "3 min"
+    assert sleep_selected_text(.BtLevel2, 30u8) == "30 min"
+    assert sleep_selected_text(.G24Level1, 10u8) == "10 min"
+    assert sleep_selected_text(.G24Level1, 15u8) == "15 min"
+    assert sleep_selected_text(.G24Level2, 3u8) == "3 min"
+    assert sleep_selected_text(.G24Level2, 30u8) == "30 min"
+    for field in m725.protocol.SLEEP_FIELDS {
+        assert sleep_selected_text(field, 7u8) == "Unlisted value 7 min (preserved)"
+    }
+    let opt1 = m725.protocol.SleepOption { minutes: 10u8, confirmed: true }
+    let opt2 = m725.protocol.SleepOption { minutes: 1u8, confirmed: false }
+    assert sleep_option_text(opt1) == "10 min"
+    assert sleep_option_text(opt2) == "1 min"
+    for field in m725.protocol.SLEEP_FIELDS {
+        let options = m725.protocol.sleep_options(field)
+        for i in 0..options.len() {
+            assert sleep_option_text(options[i]) == "${options[i].minutes} min"
+        }
+    }
+
+    assert polling_title(.Hz125) == "125 Hz"
+    assert polling_title(.Hz250) == "250 Hz"
+    assert polling_title(.Hz500) == "500 Hz"
+    assert polling_title(.Hz1000) == "1,000 Hz"
+
+    assert action_selected_label(0u32) == "Unassigned"
+    assert action_selected_label(m725.protocol.FixedAction.code(.LeftClick)) == "Left click"
+    assert action_selected_label(m725.protocol.FixedAction.code(.DpiCycle)) == "DPI Cycle"
+    let fire_code = m725.protocol.encode_key_action(m725.protocol.KeyAction.Fire { interval_ms: 50u8, count: 2u8 }) catch { _ => 0u32 }
+    assert action_selected_label(fire_code) == "Fire 50 ms / 2 keys"
+    let kb_code = m725.protocol.encode_key_action(m725.protocol.KeyAction.Keyboard {
+        modifiers: app_test_mods(0u8)
+        key: app_test_key_named("a")
+    }) catch { _ => 0u32 }
+    assert action_selected_label(kb_code) == "Keyboard A"
+    assert action_selected_label(0x00A030u32) == "Unknown"
+    assert action_selected_label(0x700000u32) == "Unknown"
+
+    let text = m725.protocol.action_display(m725.protocol.KeyAction.Fixed(.LeftClick))
+    assert text == "Left click"
+    assert m725.protocol.action_display(m725.protocol.KeyAction.Fixed(.DpiCycle)) == "DPI Cycle"
+    assert m725.protocol.action_display(m725.protocol.KeyAction.Fixed(.VolumePlus)) == "Volume +"
+    assert m725.protocol.action_display(m725.protocol.KeyAction.Fixed(.WakeUp)) == "Wake Up"
+    assert m725.protocol.action_display(m725.protocol.KeyAction.Fixed(.SelectAll)) == "Select All"
+    assert m725.protocol.action_display(m725.protocol.KeyAction.Keyboard {
+        modifiers: m725.protocol.MOD_CTRL.union(m725.protocol.MOD_SHIFT)
+        key: app_test_key_named("z")
+    }) == "Keyboard Ctrl + Shift + Z"
+}

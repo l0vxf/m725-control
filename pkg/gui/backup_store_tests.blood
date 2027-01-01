@@ -1,0 +1,172 @@
+namespace m725.gui
+
+// Backup file tests mirrored from crates/m725-gui/tests/backup_store.rs.
+
+priv const TEST_LIVE_SETTINGS: str = "00010402000100ff000000020200010007079001ff000001000e0e20030000ff01001f1f400600ff0001002f2f800c00ffff010050500019ff00ff000003030000000000000003030000000000030a030a0100000000"
+
+priv fn test_baseline_backup() -> m725.cli.Backup {
+    m725.cli.Backup.from_snapshot(m725.device.Snapshot {
+        settings: m725.protocol.SettingsBlock.from_bytes(m725.cli.fx_block86(TEST_LIVE_SETTINGS))
+        keymap: m725.cli.fx_keymap_read()
+        descriptor: m725.protocol.DescriptorBlock.from_bytes(m725.cli.fx_descriptor())
+    })
+}
+
+priv fn write_plain(path: str, text: str) -> () needs { std.sys.Fs } {
+    std.sys.write_text(path, text) catch { _ => {} }
+}
+
+priv fn save_ok(dir: str, backup: m725.cli.Backup, secs: u64) -> str needs { std.sys.Fs } {
+    match (try save_backup(dir, backup, secs)) {
+        .Ok(v) => v
+        .Err(e) => { assert false; let _ = e; "" }
+    }
+}
+
+priv fn read_ok(path: str) -> m725.cli.Backup needs { std.sys.Fs } {
+    match (try read_backup(path)) {
+        .Ok(v) => v
+        .Err(e) => { assert false; let _ = e; test_baseline_backup() }
+    }
+}
+
+priv fn list_ok(dir: str) -> Vec<BackupEntry> needs { std.sys.Fs } {
+    match (try list_backups(dir)) {
+        .Ok(v) => v
+        .Err(e) => { assert false; let _ = e; let empty: Vec<BackupEntry> = []; empty }
+    }
+}
+
+priv fn delete_err(path: str) -> str needs { std.sys.Fs } {
+    match (try delete_backup(path)) {
+        .Err(e) => e.message.clone()
+        .Ok(_) => { assert false; "" }
+    }
+}
+
+test "utc_stamp_and_display_are_correct" {
+    assert format_utc_stamp(0) == "19700101-000000Z"
+    assert format_utc_display(0) == "1970-01-01 00:00:00 UTC"
+    assert format_utc_stamp(1_700_000_000) == "20231114-221320Z"
+    assert format_utc_display(1_700_000_000) == "2023-11-14 22:13:20 UTC"
+    assert format_utc_display(951_782_400) == "2000-02-29 00:00:00 UTC"
+}
+
+test "display_helpers_for_entry_metadata" {
+    assert format_stamp_key_display(20231114221320) == .Some("2023-11-14 22:13:20 UTC")
+    assert format_stamp_key_display(123) == .None
+    assert entry_kind("pre-apply-20231114-221340Z.txt") == "Backup"
+    assert entry_kind("backup-20231114-221320Z.txt") == "Manual"
+    assert entry_kind("other.txt") == "Backup"
+    assert format_size(980) == "980 B"
+    assert format_size(1536) == "1.5 KB"
+    assert format_size(2 * 1024 * 1024) == "2.0 MB"
+}
+
+test "summary_reads_the_settings_block" {
+    assert summarize_backup(test_baseline_backup()) == "500 Hz · Dpi3 active · 5/5 stages enabled"
+}
+
+test "save_backup_uses_unique_manual_names_and_round_trips" {
+  provide { std.sys.MemFs } {
+    let dir = "/m725-gui-save"
+    let backup = test_baseline_backup()
+
+    let first = save_ok(dir, backup, 1_700_000_000)
+    let second = save_ok(dir, backup, 1_700_000_000)
+    let third = save_ok(dir, backup, 1_700_000_000)
+
+    assert (std.path.file_name(first) catch { _ => "" }) == "backup-20231114-221320Z.txt"
+    assert (std.path.file_name(second) catch { _ => "" }) == "backup-20231114-221320Z-1.txt"
+    assert (std.path.file_name(third) catch { _ => "" }) == "backup-20231114-221320Z-2.txt"
+    assert (std.sys.Fs.exists(first) catch { _ => false }) && (std.sys.Fs.exists(second) catch { _ => false }) && (std.sys.Fs.exists(third) catch { _ => false })
+    for path in [first.clone(), second.clone(), third.clone()] {
+        let name = std.path.file_name(path) catch { _ => "" }
+        assert entry_kind(name) == "Manual"
+    }
+
+    let text = std.sys.Fs.read_text(first) catch { _ => "" }
+    assert text.starts_with("# m725-cli backup v1")
+    assert read_ok(first) == backup
+    assert read_ok(second) == backup
+  }
+}
+
+test "list_backups_sorts_newest_first_and_flags_unreadable_files" {
+  provide { std.sys.MemFs } {
+    let dir = "/m725-gui-list"
+    let backup = test_baseline_backup()
+    let manual = save_ok(dir, backup, 1_700_000_000)
+    let legacy = std.path.join(dir, "pre-apply-20231114-221500Z.txt")
+    write_plain(legacy, m725.cli.Backup.to_text(backup))
+    write_plain(std.path.join(dir, "broken.txt"), "not a backup")
+    write_plain(std.path.join(dir, "ignore.md"), "not a backup")
+
+    let entries = list_ok(dir)
+    assert entries.len() == 3
+    assert entries[0].file_name == "pre-apply-20231114-221500Z.txt"
+    assert entry_kind(entries[0].file_name) == "Backup"
+    assert entries[0].readable
+    assert entries[0].summary == "500 Hz · Dpi3 active · 5/5 stages enabled"
+    assert entries[1].file_name == "backup-20231114-221320Z.txt"
+    assert entry_kind(entries[1].file_name) == "Manual"
+    assert entries[1].readable
+    assert entries[2].file_name == "broken.txt"
+    assert !entries[2].readable
+    assert entries[2].summary.starts_with("Not a valid backup:")
+    assert entries[0].path == legacy
+    assert entries[1].path == manual
+  }
+}
+
+test "delete_backup_removes_only_the_chosen_file" {
+  provide { std.sys.MemFs } {
+    let dir = "/m725-gui-delete"
+    let backup = test_baseline_backup()
+    let first = save_ok(dir, backup, 1_700_000_000)
+    let second = save_ok(dir, backup, 1_700_000_100)
+    let unrelated = std.path.join(dir, "broken.txt")
+    write_plain(unrelated, "not a backup")
+
+    match (try delete_backup(first)) {
+        .Ok(_) => {}
+        .Err(e) => { assert false; let _ = e }
+    }
+    assert !(std.sys.Fs.exists(first) catch { _ => true })
+    assert std.sys.Fs.exists(second) catch { _ => false }
+    assert std.sys.Fs.exists(unrelated) catch { _ => false }
+    assert read_ok(second) == backup
+
+    let entries = list_ok(dir)
+    assert entries.len() == 2
+    for entry in entries {
+        assert entry.path != first
+    }
+
+    let err = delete_err(first)
+    assert err.contains("could not delete backup")
+  }
+}
+
+test "missing_directory_lists_empty_and_bad_reads_error" {
+  provide { std.sys.MemFs } {
+    let dir = "/m725-gui-missing"
+    assert list_ok(dir).len() == 0
+
+    let missing = std.path.join(dir, "nope.txt")
+    let err = match (try read_backup(missing)) {
+        .Err(e) => e.message.clone()
+        .Ok(_) => { assert false; "" }
+    }
+    assert err.contains("could not read backup")
+
+    let bad = std.path.join(dir, "bad.txt")
+    std.sys.Fs.make_dir_all(dir) catch { _ => {} }
+    write_plain(bad, "settings=zz")
+    let err = match (try read_backup(bad)) {
+        .Err(e) => e.message.clone()
+        .Ok(_) => { assert false; "" }
+    }
+    assert err.contains("invalid backup")
+  }
+}

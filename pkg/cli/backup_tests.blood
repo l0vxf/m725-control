@@ -1,0 +1,84 @@
+namespace m725.cli
+
+// Backup file round-trip and rejection tests.
+
+test "backup_round_trips_and_has_readable_text_format" {
+    let snap = fx_sample_snapshot()
+    let backup = Backup.from_snapshot(snap)
+    let text = backup.to_text()
+    let lines = std.text.lines(text)
+    assert lines[0] == "# m725-cli backup v1 - Redragon M725-LIT (wired)"
+    assert lines[1] == "settings=${hex_lower(fx_block86(FX_READ86))}"
+    assert lines[2] == "keymap=${hex_lower(fx_keymap_read().bytes)}"
+    assert lines[3] == "descriptor=${hex_lower(fx_descriptor())}"
+    let parsed = Backup.from_text(text)?
+    assert parsed == backup
+    assert parsed.settings.bytes == fx_read_settings().bytes
+    assert parsed.keymap.bytes == fx_keymap_read().bytes
+    assert parsed.descriptor.bytes == m725.protocol.DescriptorBlock.from_bytes(fx_descriptor()).bytes
+}
+
+test "backup_parser_accepts_crlf_extra_comments_blank_lines_and_case" {
+    let backup = Backup.from_snapshot(fx_sample_snapshot())
+    let text = backup.to_text()
+    let messy = "\r\n# a different comment\r\n"
+    for line in std.text.lines(text) {
+        let pair = std.text.split_once(line, "=") catch { _ => std.text.Pair { before: "", after: "" } }
+        if pair.before.len() > 0 {
+            messy.push("  ")
+            messy.push(std.text.ascii_upper_str(pair.before))
+            messy.push(" = ")
+            messy.push(std.text.ascii_upper_str(pair.after))
+            messy.push("  \r\n\r\n")
+        }
+    }
+    let parsed = Backup.from_text(messy)?
+    assert parsed == backup
+}
+
+test "backup_parser_rejects_bad_files" {
+    let backup = Backup.from_snapshot(fx_sample_snapshot())
+    let text = backup.to_text()
+    let missing = ""
+    for l in std.text.lines(text) {
+        if !l.starts_with("descriptor=") {
+            missing.push(l)
+            missing.push("\n")
+        }
+    }
+    let missing_err = match try Backup.from_text(missing) {
+        .Err(e) => e.message()
+        .Ok(_) => ""
+    }
+    assert missing_err.contains("missing")
+    let short = std.text.replace(text, hex_lower(fx_block86(FX_READ86)), "0011")
+    match try Backup.from_text(short) {
+        .Err(_) => {}
+        .Ok(_) => assert false
+    }
+    let badhex = std.text.replace(text, "settings=00", "settings=zz")
+    match try Backup.from_text(badhex) {
+        .Err(_) => {}
+        .Ok(_) => assert false
+    }
+    let extra = "${text}extra=00\n"
+    let extra_err = match try Backup.from_text(extra) {
+        .Err(e) => e.message()
+        .Ok(_) => ""
+    }
+    assert extra_err.contains("unknown key")
+    let garbage = "${text}not a key value line\n"
+    match try Backup.from_text(garbage) {
+        .Err(_) => {}
+        .Ok(_) => assert false
+    }
+    let dup = std.text.replace(text, "keymap=", "settings=00\nkeymap=")
+    match try Backup.from_text(dup) {
+        .Err(_) => {}
+        .Ok(_) => assert false
+    }
+    match try Backup.from_text("") {
+        .Err(_) => {}
+        .Ok(_) => assert false
+    }
+}

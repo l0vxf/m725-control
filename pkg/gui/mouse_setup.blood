@@ -1,0 +1,62 @@
+namespace m725.gui
+
+// Quick mouse setup: open the Windows Mouse Properties dialog.
+//
+// The original M725 app's `windowdeviceset_1` button runs
+// `ShellExecuteW(NULL, "open", "rundll32.exe", "shell32.dll,Control_RunDLL
+// main.cpl @0", NULL, SW_SHOW)`. This module mirrors that command. It changes
+// nothing by itself and never talks to the mouse; the user edits pointer
+// speed, double-click speed and pointer precision in the Windows dialog.
+
+/// Executable the original app launches.
+pub const MOUSE_PROPERTIES_PROGRAM: str = "rundll32.exe"
+
+/// Arguments passed to `rundll32.exe`, in order.
+pub const MOUSE_PROPERTIES_ARGS: [str; 3] = ["shell32.dll,Control_RunDLL", "main.cpl", "@0"]
+
+/// The exact command line the original app runs for the mouse page (`main.cpl
+/// @0`). Kept as a string for docs, tooltips and tests.
+pub fn mouse_properties_command() -> str {
+    let args: Vec<str> = []
+    for arg in MOUSE_PROPERTIES_ARGS {
+        args.push(arg.clone())
+    }
+    "${MOUSE_PROPERTIES_PROGRAM} ${std.text.join(args, " ")}"
+}
+
+/// Open the Windows Mouse Properties dialog (Control Panel `main.cpl @0`).
+///
+/// Windows only; other platforms return a plain explanation. `rundll32.exe`
+/// is spawned directly (no shell, no waiting) so the dialog opens on the
+/// user's desktop like the original app's `ShellExecuteW(..., SW_SHOW)`.
+pub fn open_mouse_properties() -> Result<(), str> needs { std.sys.Process } {
+    if !std.os.windows() {
+        return .Err("Quick mouse setup opens the Windows Mouse Properties dialog and is only available on Windows.".clone())
+    }
+    let cmd = std.sys.command(MOUSE_PROPERTIES_PROGRAM)
+    for arg in MOUSE_PROPERTIES_ARGS {
+        std.sys.arg(mut cmd, arg)
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: true,
+    }
+    match (try std.sys.spawn_io(cmd, options)) {
+        .Ok(child) => {
+            match child.detach() {
+                .Ok(_) => .Ok(())
+                .Err(err) => {
+                    let detach = err
+                    let std.sys.IoDetachError { child, error } = detach
+                    child.abort()
+                    .Err("Could not open the Windows mouse settings: ${error}")
+                }
+            }
+        }
+        .Err(e) => .Err("Could not open the Windows mouse settings: ${e}")
+    }
+}

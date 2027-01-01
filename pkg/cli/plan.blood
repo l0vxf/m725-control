@@ -1,0 +1,293 @@
+namespace m725.cli
+
+// Planning: pure functions that turn a current block + request into a new
+// block and a one-line summary. All range/gating checks live here so the
+// binary and tests share one implementation.
+
+priv fn preset_index(preset: u8) -> u64 fails { CliError } {
+    if preset >= 1 && preset <= 5 {
+        (preset - 1).to_u64()
+    } else {
+        fail err("preset must be 1..=5 (Dpi1..Dpi5), got ${preset}")
+    }
+}
+
+pub fn dpi_error_message(e: m725.protocol.DpiError) -> str {
+    match e {
+        .NotMultipleOf50(v) => "DPI ${v} is not a multiple of 50"
+        .OutOfRange(v) => "DPI ${v} is outside the range the formula can represent (50..=12800, multiples of 50)"
+        .Unverified(v) => "DPI ${v} is outside the confirmed range 400..=4050; pass --experimental to use the unverified formula encoding"
+    }
+}
+
+priv fn sleep_options_list(field: m725.protocol.SleepField) -> str {
+    let out = ""
+    let options = m725.protocol.sleep_options(field)
+    for i in 0..options.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push("${options[i].minutes}")
+    }
+    out
+}
+
+priv fn sleep_not_option_message(field: m725.protocol.SleepField, minutes: u32) -> str {
+    "Sleep ${field.label()}: ${minutes} min is not an option for ${field.label()}; options are: ${sleep_options_list(field)}"
+}
+
+priv fn sleep_not_captured_message(field: m725.protocol.SleepField, minutes: u32) -> str {
+    "Sleep ${field.label()}: ${minutes} min was not captured; pass --experimental to use this uncaptured sleep option"
+}
+
+priv fn sleep_error_message(e: m725.protocol.SleepError) -> str {
+    match e {
+        .NotAnOption { field, minutes } => sleep_not_option_message(field, minutes.to_u32())
+        .NotCaptured { field, minutes } => sleep_not_captured_message(field, minutes.to_u32())
+    }
+}
+
+pub fn settings_error_message(e: m725.protocol.SettingsError) -> str {
+    match e {
+        .InvalidPresetIndex(i) => "invalid preset index ${i} (expected 0..=4)"
+        .InvalidActivePreset(v) => "invalid active preset value 0x${hex_upper_byte(v)} (expected 0..=4)"
+        .Dpi(d) => dpi_error_message(d)
+        .Sleep(s) => sleep_error_message(s)
+    }
+}
+
+/// Plan a DPI change for one preset (1-based). Writes only the preset's first
+/// u16; the second u16 and all other bytes are preserved.
+pub fn plan_dpi_set(old: m725.protocol.SettingsBlock, preset: u8, dpi: u32, experimental: bool) -> (m725.protocol.SettingsBlock, str) fails { CliError } {
+    let index = preset_index(preset)?
+    let before = old.preset(index) catch {
+        e => fail err(settings_error_message(e))
+    }
+    let new = old
+    if experimental {
+        new.set_preset_dpi_unverified(index, dpi) catch {
+            e => fail err(settings_error_message(e))
+        }
+    } else {
+        new.set_preset_dpi(index, dpi) catch {
+            e => fail err(settings_error_message(e))
+        }
+    }
+    if new == old {
+        return (new, "Dpi${preset} (preset ${index}): already ${dpi} DPI (no change)")
+    }
+    let before_desc = match before.dpi {
+        .Some(d) => "${d} DPI"
+        .None => "invalid DPI encoding (0x${hex_upper_u16(before.dpi_encoded)})"
+    }
+    let suffix = if dpi < m725.protocol.DPI_CONFIRMED_MIN || dpi > m725.protocol.DPI_CONFIRMED_MAX {
+        " [experimental formula value]"
+    } else {
+        ""
+    }
+    (new, "Dpi${preset} (preset ${index}): ${before_desc} -> ${dpi} DPI${suffix}")
+}
+
+/// Plan enabling or disabling preset `preset` (1-based). Touches only its
+/// enable byte.
+pub fn plan_dpi_enable(old: m725.protocol.SettingsBlock, preset: u8, enabled: bool) -> (m725.protocol.SettingsBlock, str) fails { CliError } {
+    let index = preset_index(preset)?
+    let before = old.preset(index) catch {
+        e => fail err(settings_error_message(e))
+    }
+    if before.is_enabled() == enabled {
+        let state = if enabled { "enabled" } else { "disabled" }
+        return (old, "Dpi${preset}: already ${state} (no change)")
+    }
+    let new = old
+    new.set_preset_enabled(index, enabled) catch {
+        e => fail err(settings_error_message(e))
+    }
+    let verb = if enabled { "disabled -> enabled" } else { "enabled -> disabled" }
+    (new, "Dpi${preset}: ${verb}")
+}
+
+/// Plan changing the active preset (1-based). Sets the 0-based index byte 12.
+pub fn plan_active_preset(old: m725.protocol.SettingsBlock, preset: u8) -> (m725.protocol.SettingsBlock, str) fails { CliError } {
+    let index = preset_index(preset)?
+    let old_raw = old.active_preset_index()
+    if old_raw.to_u64() == index {
+        return (old, "active preset: already Dpi${preset} (no change)")
+    }
+    let old_desc = if old_raw.to_u64() < m725.protocol.PRESET_COUNT {
+        "Dpi${old_raw + 1u8}"
+    } else {
+        "invalid index ${old_raw}"
+    }
+    let new = old
+    new.set_active_preset(index.to_u8()) catch {
+        e => fail err(settings_error_message(e))
+    }
+    (new, "active preset: ${old_desc} -> Dpi${preset}")
+}
+
+/// Resolve a CLI polling-rate argument to a confirmed `PollingRate`.
+pub fn resolve_polling_rate(rate: u32) -> m725.protocol.PollingRate fails { CliError } {
+    match rate {
+        125 => .Hz125
+        250 => .Hz250
+        500 => .Hz500
+        1000 => .Hz1000
+        other => fail err("unsupported polling rate ${other} Hz; supported rates: 125, 250, 500, 1000")
+    }
+}
+
+/// Plan a polling-rate change. The confirmed rates 125, 250, 500 and 1000 Hz
+/// are accepted; touches only byte 11.
+pub fn plan_polling_set(old: m725.protocol.SettingsBlock, rate: u32) -> (m725.protocol.SettingsBlock, str) fails { CliError } {
+    let target = resolve_polling_rate(rate)?
+    if old.polling_raw() == target.code() {
+        return (old, "polling: already ${rate} Hz (no change)")
+    }
+    let before_desc = match old.polling() {
+        .Some(r) => "${r.hz()} Hz"
+        .None => "unknown code 0x${hex_upper_byte(old.polling_raw())}"
+    }
+    let new = old
+    new.set_polling(target)
+    (new, "polling: ${before_desc} -> ${rate} Hz")
+}
+
+/// Plan a debounce change. The confirmed values 6, 8 and 12 ms are accepted;
+/// touches only byte 81.
+pub fn plan_debounce_set(old: m725.protocol.SettingsBlock, ms: u32) -> (m725.protocol.SettingsBlock, str) fails { CliError } {
+    let target: m725.protocol.Debounce = match ms {
+        6 => .Ms6
+        8 => .Ms8
+        12 => .Ms12
+        other => fail err("unsupported debounce ${other} ms; supported values: 6, 8, 12")
+    }
+    if old.debounce_raw() == target.code() {
+        return (old, "Debounce: already ${ms} ms (no change)")
+    }
+    let before_desc = match old.debounce() {
+        .Some(debounce) => "${debounce.ms()} ms"
+        .None => "unknown code 0x${hex_upper_byte(old.debounce_raw())}"
+    }
+    let new = old
+    new.set_debounce(target)
+    (new, "Debounce: ${before_desc} -> ${ms} ms")
+}
+
+/// Plan a sleep-timer change for `field`. Values outside that field's original
+/// option list are rejected before any gating; listed but uncaptured options
+/// require `experimental`. Touches only the field's byte (77..=80).
+pub fn plan_sleep_set(old: m725.protocol.SettingsBlock, field: m725.protocol.SleepField, minutes: u32, experimental: bool) -> (m725.protocol.SettingsBlock, str) fails { CliError } {
+    let found: Option<m725.protocol.SleepOption> = .None
+    for option in m725.protocol.sleep_options(field) {
+        if option.minutes.to_u32() == minutes {
+            found = .Some(option)
+        }
+    }
+    let option = match found {
+        .Some(o) => o
+        .None => fail err(sleep_not_option_message(field, minutes))
+    }
+    if !option.confirmed && !experimental {
+        fail err(sleep_not_captured_message(field, minutes))
+    }
+    let before = old.sleep_minutes(field)
+    let new = old
+    if experimental {
+        new.set_sleep_minutes_unverified(field, option.minutes) catch {
+            e => fail err(settings_error_message(e))
+        }
+    } else {
+        new.set_sleep_minutes(field, option.minutes) catch {
+            e => fail err(settings_error_message(e))
+        }
+    }
+    if new == old {
+        return (new, "Sleep ${field.label()}: already ${minutes} min (no change)")
+    }
+    let suffix = if option.confirmed { "" } else { " [experimental]" }
+    (new, "Sleep ${field.label()}: ${before} min -> ${minutes} min${suffix}")
+}
+
+/// Plan an RGB colour change for preset `preset` (1-based). Always gated by
+/// `experimental`: custom colours were never produced by the original app, so
+/// writing them is guesswork.
+pub fn plan_rgb_set(old: m725.protocol.SettingsBlock, preset: u8, rgb: [u8; 3], experimental: bool) -> (m725.protocol.SettingsBlock, str) fails { CliError } {
+    let index = preset_index(preset)?
+    if !experimental {
+        fail err("writing RGB for Dpi${preset} is experimental (only fixed per-preset colours were captured); pass --experimental to allow it")
+    }
+    let before = old.preset(index) catch {
+        e => fail err(settings_error_message(e))
+    }
+    let new = old
+    new.set_preset_rgb(index, rgb) catch {
+        e => fail err(settings_error_message(e))
+    }
+    if before.rgb == rgb {
+        return (new, "Dpi${preset}: RGB already ${rgb_hex(rgb)} (no change)")
+    }
+    (new, "Dpi${preset}: RGB ${rgb_hex(before.rgb)} -> ${rgb_hex(rgb)} [experimental]")
+}
+
+priv fn rgb_hex(c: [u8; 3]) -> str {
+    "#${hex_upper_byte(c[0])}${hex_upper_byte(c[1])}${hex_upper_byte(c[2])}"
+}
+
+/// Plan reassigning key-map record `record` (0..=41) to a typed action.
+///
+/// Only confirmed actions may be written without `experimental`; live-tested
+/// (Back, Right click, Middle click) and experimental (custom Fire parameters,
+/// uncaptured keyboard combinations, Win modifier) actions need it. Encodes via
+/// `encode_key_action` and replaces only the record's 3 bytes.
+pub fn plan_keymap_set(old: m725.protocol.KeyMapBlock, record: u64, action: m725.protocol.KeyAction, experimental: bool) -> (m725.protocol.KeyMapBlock, str) fails { CliError } {
+    if record >= m725.protocol.KEYMAP_RECORDS {
+        fail err("record must be 0..=${m725.protocol.KEYMAP_RECORDS - 1} (got ${record})")
+    }
+    if !action_write_allowed(action, experimental) {
+        let shown = m725.protocol.action_display(action.clone())
+        let support = support_label(m725.protocol.action_support(action))
+        fail err("key action ${shown} is ${support}; pass --experimental to write it")
+    }
+    let code = m725.protocol.encode_key_action(action) catch {
+        e => fail err("could not encode key action: ${key_action_error_debug(e)}")
+    }
+    let old_code = old.code(record) catch { _ => 0u32 }
+    let new = old
+    new.set_code(record, code) catch {
+        e => fail err("could not write key code 0x${hex_upper_u24(code)}: ${keymap_error_debug(e)}")
+    }
+    if old_code == code {
+        return (new, "record ${record}: already ${record_description(code)} (no change)")
+    }
+    (new, "record ${record}: ${record_description(old_code)} -> ${record_description(code)}")
+}
+
+/// Plan assigning a macro reference to key-map record `record`.
+///
+/// The reference must exist in `library` and the library's events must pass
+/// the `--experimental` gate; only the record's 3 bytes change.
+pub fn plan_keymap_set_macro(old: m725.protocol.KeyMapBlock, record: u64, reference: m725.protocol.MacroRef, library: [m725.protocol.Macro], experimental: bool) -> (m725.protocol.KeyMapBlock, str) fails { CliError } {
+    if record >= m725.protocol.KEYMAP_RECORDS {
+        fail err("record must be 0..=${m725.protocol.KEYMAP_RECORDS - 1} (got ${record})")
+    }
+    if reference.index.to_u64() >= library.len() {
+        fail err("macro index ${reference.index} is not in the macro file (it has ${library.len()} macro(s))")
+    }
+    if !macro_write_allowed(library, experimental) {
+        fail err("the macro file contains events outside the confirmed set (only keyboard a/b/c and mouse left/right were captured); pass --experimental to write it")
+    }
+    let code = m725.protocol.encode_macro_ref(reference) catch {
+        e => fail err(e.message())
+    }
+    let old_code = old.code(record) catch { _ => 0u32 }
+    let new = old
+    new.set_code(record, code) catch {
+        e => fail err("could not write key code 0x${hex_upper_u24(code)}: ${keymap_error_debug(e)}")
+    }
+    let new_desc = record_description_with_library(code, library)
+    if old_code == code {
+        return (new, "record ${record}: already ${new_desc} (no change)")
+    }
+    (new, "record ${record}: ${record_description_with_library(old_code, library)} -> ${new_desc}")
+}

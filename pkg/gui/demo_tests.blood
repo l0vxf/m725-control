@@ -1,0 +1,174 @@
+namespace m725.gui
+
+// Tests for the developer demo source, mirrored from
+// crates/m725-gui/tests/demo.rs.
+
+priv fn demo_test_has_link(events: [Event], expected: m725.device.LinkKind) -> bool {
+    for i in 0..events.len() {
+        match events[i] {
+            .Link(kind) => {
+                if kind == expected {
+                    return true
+                }
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+priv fn demo_test_refreshed_snapshot(events: [Event]) -> Option<m725.device.Snapshot> {
+    for i in 0..events.len() {
+        match events[i] {
+            .Refreshed(result) => match result {
+                .Ok(snapshot) => return .Some(snapshot)
+                .Err(_) => ()
+            }
+            _ => ()
+        }
+    }
+    .None
+}
+
+priv fn demo_test_has_battery(events: [Event], percent: u8, power: m725.protocol.PowerState) -> bool {
+    for i in 0..events.len() {
+        match events[i] {
+            .Battery(result) => match result {
+                .Ok(reading) => {
+                    if reading.percent == percent && reading.power == power {
+                        return true
+                    }
+                }
+                .Err(_) => ()
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+priv fn demo_test_last_is_battery(events: [Event], percent: u8, power: m725.protocol.PowerState) -> bool {
+    match events[events.len() - 1u64] {
+        .Battery(result) => match result {
+            .Ok(reading) => reading.percent == percent && reading.power == power
+            .Err(_) => false
+        }
+        _ => false
+    }
+}
+
+priv fn demo_test_applied_index(events: [Event]) -> u64 {
+    for i in 0..events.len() {
+        match events[i] {
+            .Applied(result) => match result {
+                .Ok(_) => return i
+                .Err(_) => ()
+            }
+            _ => ()
+        }
+    }
+    assert false
+    0u64
+}
+
+test "demo_source_reads_baseline_and_reports_stale_keymap_after_write" {
+    provide { m725.gui.MemoryDeviceIo, std.sys.Clock.Fixed } {
+        let state = DemoSource.new().into_state()
+        let events = process_command(mut state, .Refresh)
+        assert demo_test_has_link(events, .Wired)
+        let baseline = match demo_test_refreshed_snapshot(events) {
+            .Some(snapshot) => snapshot
+            .None => { assert false; demo_baseline_snapshot() }
+        }
+        match baseline.settings.polling() { .Some(.Hz500) => (), _ => assert false }
+        assert (baseline.keymap.code(3) catch { _ => 0u32 }) == 0x101000u32
+
+        let settings = baseline.settings
+        settings.set_polling(.Hz1000)
+        let keymap = baseline.keymap
+        keymap.set_code(3, 0x130300u32) catch { _ => { assert false } }
+
+        let request = ApplyRequest {
+            settings: .Some(settings)
+            keymap: .Some(keymap)
+            previous_keymap: baseline.keymap
+            macro_upload: .None
+        }
+        let apply_events = process_command(mut state, .Apply(request))
+        assert demo_test_has_link(apply_events, .Wired)
+        let applied_index = demo_test_applied_index(apply_events)
+        match apply_events[applied_index] {
+            .Applied(result) => match result {
+                .Ok(report) => {
+                    match report.settings_verdict { .Some(.Exact) => (), _ => assert false }
+                    match report.keymap_verdict { .Some(.StaleEqualsPrevious) => (), _ => assert false }
+                    let has_warning = false
+                    for i in 0..report.warnings.len() {
+                        if report.warnings[i].contains("read-back") {
+                            has_warning = true
+                        }
+                    }
+                    assert has_warning
+                    match report.snapshot {
+                        .Some(shown) => {
+                            assert (shown.keymap.code(3) catch { _ => 0u32 }) == 0x130300u32
+                        }
+                        .None => assert false
+                    }
+                }
+                .Err(_) => assert false
+            }
+            _ => assert false
+        }
+
+        // A fresh read still returns the stale block, like the hardware.
+        let reread_events = process_command(mut state, .Refresh)
+        let reread = match demo_test_refreshed_snapshot(reread_events) {
+            .Some(snapshot) => snapshot
+            .None => { assert false; demo_baseline_snapshot() }
+        }
+        assert (reread.keymap.code(3) catch { _ => 0u32 }) == 0x101000u32
+        match reread.settings.polling() { .Some(.Hz1000) => (), _ => assert false }
+    }
+}
+
+test "demo_source_reports_battery_on_refresh_and_apply" {
+    provide { m725.gui.MemoryDeviceIo, std.sys.Clock.Fixed } {
+        let state = DemoSource.new().into_state()
+        let events = process_command(mut state, .Refresh)
+        assert demo_test_has_battery(events, 97u8, .NotCharging)
+        let snapshot = match demo_test_refreshed_snapshot(events) {
+            .Some(snapshot) => snapshot
+            .None => { assert false; demo_baseline_snapshot() }
+        }
+        assert demo_test_last_is_battery(events, 97u8, .NotCharging)
+        let settings = snapshot.settings
+        settings.set_polling(.Hz1000)
+        let request = ApplyRequest {
+            settings: .Some(settings)
+            keymap: .None
+            previous_keymap: snapshot.keymap
+            macro_upload: .None
+        }
+        let apply_events = process_command(mut state, .Apply(request))
+        assert demo_test_has_battery(apply_events, 97u8, .NotCharging)
+        let _applied = demo_test_applied_index(apply_events)
+        assert demo_test_last_is_battery(apply_events, 97u8, .NotCharging)
+    }
+}
+
+test "demo_missing_source_reports_connection_error" {
+    provide { m725.gui.MemoryDeviceIo, std.sys.Clock.Fixed } {
+        let state = demo_missing_state()
+        let events = process_command(mut state, .Refresh)
+        let message = match events[events.len() - 1u64] {
+            .Refreshed(result) => match result {
+                .Err(message) => message.clone()
+                .Ok(_) => { assert false; "" }
+            }
+            _ => { assert false; "" }
+        }
+        assert message.contains("no Redragon")
+        assert message.contains("2.4 GHz receiver")
+    }
+}
