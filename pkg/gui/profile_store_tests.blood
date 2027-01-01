@@ -558,6 +558,7 @@ test "profile_import_accepts_plain_backup_and_profile_text" {
 test "profile_failed_import_creates_no_folder" {
     provide { std.sys.MemFs } {
         let base = "/profile-test-bad-import"
+        std.sys.Fs.make_dir_all(base) catch { _ => assert false }
         let bad = std.path.join(base, "bad.json")
         profile_write_text(bad, "{\"format\":\"other\"}")
         let profiles = std.path.join(base, "profiles")

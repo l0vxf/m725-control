@@ -212,7 +212,7 @@ pub shareable extern service HidSetup {
     fn hid_get_attributes(handle: u64, mut attributes: HidAttributes) -> u8 = "HidD_GetAttributes"
     fn hid_get_preparsed_data(handle: u64, mut cell: PtrCell) -> u8 = "HidD_GetPreparsedData"
     fn hid_p_get_caps(preparsed: u64, mut caps: HidpCaps) -> i32 = "HidP_GetCaps"
-    fn hid_p_free_preparsed_data(preparsed: u64) -> u8 = "HidP_FreePreparsedData"
+    fn hid_p_free_preparsed_data(preparsed: u64) -> u8 = "HidD_FreePreparsedData"
     fn hid_get_product_string(handle: u64, @ptr mut buf: [u16], buf_len: u32) -> u8 = "HidD_GetProductString"
     fn hid_get_manufacturer_string(handle: u64, @ptr mut buf: [u16], buf_len: u32) -> u8 = "HidD_GetManufacturerString"
     fn create_file_w(
